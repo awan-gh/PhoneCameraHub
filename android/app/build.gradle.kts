@@ -12,7 +12,7 @@ android {
         applicationId = "app.phonecamera"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
+        versionCode = 100
         versionName = "0.1.0"
         // Phones only: skips the x86 copies of ML Kit's native code.
         ndk { abiFilters += "arm64-v8a" }

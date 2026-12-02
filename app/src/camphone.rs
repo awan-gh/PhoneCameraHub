@@ -272,7 +272,11 @@ pub fn adb_available() -> bool {
 /// "Manufacturer Model", matching what the app's Wi-Fi beacon announces;
 /// None when CameraPhone isn't installed on that device.
 pub fn adb_model(serial: &str) -> Option<String> {
-    adb(&["-s", serial, "shell", "pm", "path", "com.cameraphone.app"]).filter(|o| o.starts_with("package:"))?;
+    // Our Phone Camera app, or the older CameraPhone (same protocol).
+    let has = |pkg: &str| adb(&["-s", serial, "shell", "pm", "path", pkg]).is_some_and(|o| o.starts_with("package:"));
+    if !has("app.phonecamera") && !has("com.cameraphone.app") {
+        return None;
+    }
     let m = adb(&["-s", serial, "shell", "getprop", "ro.product.manufacturer"])?;
     let d = adb(&["-s", serial, "shell", "getprop", "ro.product.model"])?;
     Some(format!("{} {}", m.trim(), d.trim()).trim().to_string()).filter(|s| !s.is_empty())
@@ -283,6 +287,12 @@ fn adb_path() -> std::path::PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         cands.push(exe.with_file_name("adb").join("adb.exe"));
         cands.push(exe.with_file_name("adb.exe"));
+    }
+    // An Android SDK named by the usual variables, or Android Studio's default.
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(d) = std::env::var_os(var) {
+            cands.push(std::path::PathBuf::from(d).join("platform-tools").join("adb.exe"));
+        }
     }
     if let Some(l) = std::env::var_os("LOCALAPPDATA") {
         cands.push(std::path::PathBuf::from(l).join("Android\\Sdk\\platform-tools\\adb.exe"));

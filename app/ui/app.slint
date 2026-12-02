@@ -321,7 +321,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 if phones.length == 0: Caption {
-                    text: "No phones yet. Open LensLink (iPhone) or CameraPhone (Android) on your phone and it shows up here by itself, or use Add phone.";
+                    text: "No phones yet. Open LensLink (iPhone) or Phone Camera (Android) on your phone and it shows up here by itself, or use Add phone.";
                 }
                 Rectangle { vertical-stretch: 1; }
                 Button {
@@ -395,7 +395,7 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             VerticalLayout {
                                 Text { text: "Add phones automatically"; }
-                                Caption { text: "Phones running LensLink or CameraPhone on your network or USB are added when found."; }
+                                Caption { text: "Phones running LensLink or Phone Camera on your network or USB are added when found."; }
                             }
                             Switch {
                                 checked <=> auto-add;
@@ -740,7 +740,7 @@ export component AppWindow inherits Window {
                     font-weight: 600;
                 }
                 if found.length == 0: Caption {
-                    text: "Searching… Open LensLink (iPhone) or CameraPhone (Android) on the phone. Phones already in your list aren't shown.";
+                    text: "Searching… Open LensLink (iPhone) or Phone Camera (Android) on the phone. Phones already in your list aren't shown.";
                 }
                 for f in found: HorizontalLayout {
                     spacing: 10px;
@@ -762,7 +762,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 10px;
                     ComboBox {
-                        model: ["LensLink (iPhone/iPad)", "CameraPhone (Android)"];
+                        model: ["LensLink (iPhone/iPad)", "Phone Camera (Android)"];
                         current-index <=> add-app;
                     }
                     ComboBox {
@@ -779,7 +779,7 @@ export component AppWindow inherits Window {
                     text <=> add-pin;
                 }
                 if add-via == 0: Caption {
-                    text: add-app == 0 ? "Uses the first iPhone/iPad on USB (needs Apple Devices or iTunes)." : "Uses the first Android phone on USB (USB debugging on, this PC allowed).";
+                    text: add-app == 0 ? "Uses the first iPhone/iPad on USB (needs Apple Devices or iTunes)." : "Uses the first Android phone on USB (needs USB debugging on and adb: the Android SDK platform-tools, found via ANDROID_HOME).";
                 }
                 if add-error != "": Text {
                     text: add-error;
