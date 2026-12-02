@@ -114,6 +114,8 @@ struct Src {
     paused: bool,
     /// Last time discovery woke this phone after it stopped trying.
     resumed: Option<Instant>,
+    /// Disconnected by the user: stays so until Connect.
+    disconnected: bool,
 }
 
 impl Src {
@@ -137,6 +139,7 @@ impl Src {
             error: None,
             paused: false,
             resumed: None,
+            disconnected: false,
         }
     }
 
@@ -838,7 +841,7 @@ fn refresh_detail(app: &App) {
     ui.set_status_text(text.into());
     ui.set_status_tone(tone);
     ui.set_is_live(live);
-    ui.set_is_paused(s.paused);
+    ui.set_is_paused(s.paused || s.disconnected);
     ui.set_connected(s.connected);
     // Only the old CameraPhone app has a PIN; our Phone Camera app doesn't.
     let pin_editable = s.kind == Kind::CameraPhone && !s.usb && s.state["app"] != "PhoneCamera";
@@ -936,9 +939,12 @@ fn sync_preview(app: &App) {
         return;
     }
     let ui = &app.ui;
-    // Only while that phone's video is actually on screen: an empty native
-    // window would show whatever is behind the app.
-    let live_selected = app.selected.and_then(|i| app.sources.get(i)).is_some_and(|s| app.hub.live.load(Ordering::Relaxed) == s.src.id && app.hub.is_shown(s.src.id));
+    let sel = app.selected.and_then(|i| app.sources.get(i));
+    let live_selected = sel.is_some_and(|s| app.hub.live.load(Ordering::Relaxed) == s.src.id);
+    // The native window only once that phone's video is on screen (an empty
+    // one would show whatever is behind the app); the preview still counts
+    // as watching before that, so decoding starts.
+    let has_video = sel.is_some_and(|s| app.hub.is_shown(s.src.id));
     let minimized = unsafe { IsIconic(app.main_hwnd).as_bool() };
     let show = app.visible && !minimized && !app.settings_page && !ui.get_add_open() && !ui.get_confirm_open() && live_selected && ui.get_show_preview();
     let k = ui.window().scale_factor();
@@ -949,6 +955,7 @@ fn sync_preview(app: &App) {
     ctl.h.store(h as u32, Ordering::Relaxed);
     ctl.enabled.store(ui.get_show_preview(), Ordering::Relaxed);
     ctl.visible.store(show, Ordering::Relaxed);
+    let show = show && has_video;
     unsafe {
         let flags = SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
         let _ = SetWindowPos(app.preview_hwnd, Some(HWND_TOP), x, y, w, h, flags);
@@ -1463,6 +1470,10 @@ fn on_src(app: &mut App, id: u64, e: SrcEv) {
     let Some(i) = app.sources.iter().position(|s| s.src.id == id) else { return };
     let is_sel = app.selected == Some(i);
     let s = &mut app.sources[i];
+    // A disconnected phone's thread is winding down: its news is stale.
+    if s.disconnected {
+        return;
+    }
     let mut controls = false;
     let mut save = false;
     match e {
@@ -1556,7 +1567,7 @@ fn on_ui(app: &mut App, msg: UiMsg) {
                     continue;
                 }
                 let moved = app.sources.iter().position(|s| {
-                    s.kind == f.kind && !s.usb && !s.connected && (s.reported == f.name || s.src.config().model == f.name)
+                    s.kind == f.kind && !s.usb && !s.connected && !s.disconnected && (s.reported == f.name || s.src.config().model == f.name)
                 });
                 if let Some(i) = moved {
                     crate::log(&format!("{} moved from {} to {}", f.name, app.sources[i].addr, f.addr));
@@ -1740,6 +1751,10 @@ pub fn run(start_hidden: bool) {
     ui.set_show_preview(settings["preview"] != false);
     ui.set_auto_add(settings["autoadd"] != false);
     ui.set_auto_start(autostart());
+    // Keep "Start with Windows" pointing at this exe (it moves with updates and renames).
+    if tray::startup_enabled() {
+        tray::set_startup(true);
+    }
     ui.set_start_with_windows(tray::startup_enabled());
 
     let app = App {
@@ -1837,9 +1852,28 @@ pub fn run(start_hidden: bool) {
     });
     ui.on_reconnect(|| {
         with_app(|a| {
-            if let Some(s) = a.selected.and_then(|i| a.sources.get(i)) {
-                s.src.reconnect();
+            let Some(i) = a.selected else { return };
+            if a.sources[i].disconnected {
+                // A fresh connection, with everything saved for this phone.
+                let cfg = a.sources[i].src.config();
+                replace_source(a, i, cfg);
+            } else {
+                a.sources[i].src.reconnect();
             }
+        });
+    });
+    ui.on_disconnect_phone(|| {
+        with_app(|a| {
+            let Some(i) = a.selected else { return };
+            let s = &mut a.sources[i];
+            s.src.stop();
+            s.disconnected = true;
+            s.connected = false;
+            s.state = Value::Null;
+            s.fps = 0;
+            s.status = "Disconnected. The phone's camera is off; press Connect to use it again.".into();
+            a.layout_sig.clear();
+            refresh_all(a);
         });
     });
     ui.on_remove_phone(|| {

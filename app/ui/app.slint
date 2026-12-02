@@ -189,6 +189,7 @@ export component AppWindow inherits Window {
     callback rename(string);
     callback go-live();
     callback reconnect();
+    callback disconnect-phone();
     callback remove-phone();
     // Camera profiles of the selected phone (saved control settings).
     in property <[string]> profiles;
@@ -488,6 +489,10 @@ export component AppWindow inherits Window {
                         text: "Put on air";
                         primary: !is-paused;
                         clicked => { root.go-live(); }
+                    }
+                    if !is-paused: Button {
+                        text: "Disconnect";
+                        clicked => { root.disconnect-phone(); }
                     }
                     Button {
                         text: "Remove";
