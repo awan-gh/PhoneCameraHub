@@ -1,0 +1,800 @@
+// Phone Camera Hub UI, Fluent style (Windows 11). The Rust side fills the
+// models; every phone app gets only the control groups it supports.
+
+import { Button, LineEdit, ComboBox, Slider, Switch, ScrollView, Palette } from "std-widgets.slint";
+
+export struct PhoneItem {
+    id: int,
+    name: string,
+    // "192.168.100.78 · Wi-Fi · LensLink"
+    detail: string,
+    status: string,
+    // 0 neutral, 1 good (live), 2 caution (idle), 3 critical (offline)
+    tone: int,
+    live: bool,
+}
+
+// One control row. kind: 0 slider, 1 choice, 2 switch, 3 buttons, 4 note.
+export struct Row {
+    key: string,
+    kind: int,
+    label: string,
+    value: float,
+    min: float,
+    max: float,
+    step: float,
+    decimals: int,
+    suffix: string,
+    options: [string],
+    selected: int,
+    checked: bool,
+    enabled: bool,
+}
+
+export struct Group {
+    title: string,
+    rows: [Row],
+}
+
+export struct FoundItem {
+    index: int,
+    name: string,
+    detail: string,
+}
+
+component Card inherits Rectangle {
+    background: Palette.alternate-background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Palette.border;
+}
+
+component StatusDot inherits Rectangle {
+    in property <int> tone;
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    background: tone == 1 ? #2fb344 : tone == 2 ? #e8a317 : tone == 3 ? #d13438 : #8a8a8a;
+}
+
+component Caption inherits Text {
+    color: Palette.foreground.with-alpha(0.65);
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+component RowView inherits VerticalLayout {
+    in-out property <Row> item;
+    callback changed(string, float, int, bool);
+    spacing: 4px;
+    if item.kind == 0: VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            Text {
+                text: item.label;
+                vertical-alignment: center;
+            }
+            Rectangle { }
+            Text {
+                horizontal-alignment: right;
+                color: Palette.foreground.with-alpha(0.7);
+                text: (item.decimals == 0 ? round(item.value) : item.decimals == 1 ? round(item.value * 10) / 10 : round(item.value * 100) / 100) + item.suffix;
+            }
+        }
+        Slider {
+            enabled: item.enabled;
+            minimum: item.min;
+            maximum: item.max;
+            step: item.step;
+            value <=> item.value;
+            changed(v) => { root.changed(item.key, v, 0, false); }
+        }
+    }
+    if item.kind == 1: HorizontalLayout {
+        spacing: 12px;
+        Text {
+            text: item.label;
+            vertical-alignment: center;
+            min-width: 110px;
+        }
+        ComboBox {
+            enabled: item.enabled;
+            model: item.options;
+            current-index <=> item.selected;
+            selected(t) => { root.changed(item.key, 0, self.current-index, false); }
+        }
+    }
+    if item.kind == 2: HorizontalLayout {
+        Text {
+            text: item.label;
+            vertical-alignment: center;
+        }
+        Rectangle { }
+        Switch {
+            enabled: item.enabled;
+            checked <=> item.checked;
+            toggled => { root.changed(item.key, 0, 0, self.checked); }
+        }
+    }
+    if item.kind == 3: HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        for opt[i] in item.options: Button {
+            text: opt;
+            enabled: item.enabled;
+            clicked => { root.changed(item.key, 0, i, false); }
+        }
+    }
+    if item.kind == 4: Caption {
+        text: item.label;
+    }
+}
+
+component GroupCard inherits Card {
+    in-out property <Group> group;
+    callback changed(string, float, int, bool);
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        Text {
+            text: group.title;
+            font-weight: 600;
+            font-size: 14px;
+        }
+        for r in group.rows: RowView {
+            item: r;
+            changed(k, v, i, c) => { root.changed(k, v, i, c); }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Phone Camera Hub";
+    icon: @image-url("icon.png");
+    min-width: 980px;
+    min-height: 660px;
+    preferred-width: 1160px;
+    preferred-height: 760px;
+
+    // ---- phones list
+    in property <[PhoneItem]> phones;
+    in-out property <int> selected: -1;
+    in property <bool> settings-page;
+    callback select-phone(int);
+    callback open-settings();
+    callback open-add();
+
+    // ---- selected phone
+    in property <string> phone-name;
+    in property <string> phone-detail;
+    in property <string> status-text;
+    in property <int> status-tone;
+    in property <bool> is-live;
+    in property <bool> is-paused;
+    in property <bool> connected;
+    in property <string> address;
+    in property <bool> address-editable;
+    // CameraPhone over Wi-Fi: the PIN, when the app asks for one.
+    in property <bool> pin-editable;
+    in property <string> pin;
+    callback set-pin(string);
+    in property <[Group]> groups-0;
+    in property <[Group]> groups-1;
+    in property <[Group]> groups-2;
+    // Width of the content pane, and how many control columns fit in it.
+    property <length> content-w: root.width - 300px - 40px;
+    out property <int> columns: content-w >= 1080px ? 3 : content-w >= 600px ? 2 : 1;
+    in-out property <bool> show-preview: true;
+    in property <string> preview-note;
+    callback rename(string);
+    callback go-live();
+    callback reconnect();
+    callback remove-phone();
+    // Camera profiles of the selected phone (saved control settings).
+    in property <[string]> profiles;
+    in-out property <int> profile-index: 0;
+    in-out property <string> profile-name;
+    in property <string> profile-note;
+    in property <bool> profiles-enabled;
+    callback profile-apply(int);
+    callback profile-save(string);
+    callback profile-delete(int);
+    // Confirmation dialog for anything that deletes.
+    in-out property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-text;
+    in property <string> confirm-button: "Delete";
+    callback confirm-accept();
+    callback set-address(string);
+    callback control(string, float, int, bool);
+    callback preview-toggled(bool);
+
+    // ---- settings page
+    in property <string> driver-text;
+    in property <string> driver-button;
+    in property <bool> driver-busy;
+    in-out property <bool> start-with-windows;
+    in-out property <bool> auto-add;
+    in-out property <bool> auto-start;
+    callback driver-action();
+    callback setting-changed(string, bool);
+    in property <string> update-status;
+    in property <string> app-version;
+    callback check-updates();
+
+    // ---- add phone dialog
+    in-out property <bool> add-open;
+    in property <[FoundItem]> found;
+    in-out property <int> add-app: 0;
+    in-out property <int> add-via: 1;
+    in-out property <string> add-address;
+    in property <string> add-error;
+    callback add-found(int);
+    in-out property <string> add-pin;
+    callback add-manual(int, int, string, string);
+
+    // ---- where the native preview window goes (logical px)
+    out property <length> pv-x: preview.absolute-position.x;
+    out property <length> pv-y: preview.absolute-position.y;
+    out property <length> pv-w: preview.width;
+    out property <length> pv-h: preview.height;
+
+    property <bool> renaming;
+    property <string> rename-text;
+
+    // Pinned to the window, so the window's size never depends on its content
+    // (the preview and columns are sized from the window width).
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        // ---------------- navigation pane
+        Rectangle {
+            width: 300px;
+            background: Palette.alternate-background;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                Text {
+                    text: "Phone Camera Hub";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Caption {
+                    text: "Pick a phone to put it on air as the \"Phone Camera\" webcam.";
+                }
+                Rectangle { height: 4px; }
+                for p[i] in phones: Rectangle {
+                    height: 64px;
+                    border-radius: 6px;
+                    background: i == selected && !settings-page ? Palette.selection-background.with-alpha(0.18)
+                        : ta.has-hover ? Palette.foreground.with-alpha(0.05) : transparent;
+                    ta := TouchArea {
+                        clicked => { root.select-phone(i); }
+                    }
+                    Rectangle {
+                        x: 0;
+                        width: 3px;
+                        height: parent.height * 0.5;
+                        border-radius: 1.5px;
+                        background: i == selected && !settings-page ? Palette.accent-background : transparent;
+                    }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        StatusDot {
+                            tone: p.tone;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: p.name;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                if p.live: Rectangle {
+                                    width: 54px;
+                                    height: 18px;
+                                    border-radius: 9px;
+                                    background: #2fb344;
+                                    Text {
+                                        text: "ON AIR";
+                                        color: white;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                    }
+                                }
+                            }
+                            Caption {
+                                text: p.detail + "  ·  " + p.status;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+                if phones.length == 0: Caption {
+                    text: "No phones yet. Open LensLink (iPhone) or CameraPhone (Android) on your phone and it shows up here by itself, or use Add phone.";
+                }
+                Rectangle { vertical-stretch: 1; }
+                Button {
+                    text: "Add phone";
+                    primary: true;
+                    clicked => { root.open-add(); }
+                }
+                Button {
+                    text: "Settings";
+                    clicked => { root.open-settings(); }
+                }
+            }
+        }
+
+        // ---------------- content
+        Rectangle {
+            background: Palette.background;
+            VerticalLayout {
+                visible: settings-page;
+                width: parent.width;
+                height: parent.height;
+                padding: 24px;
+                spacing: 16px;
+                alignment: start;
+                Text {
+                    text: "Settings";
+                    font-size: 24px;
+                    font-weight: 600;
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text {
+                            text: "Webcam driver";
+                            font-weight: 600;
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Caption {
+                                text: driver-text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: driver-button;
+                                enabled: !driver-busy;
+                                clicked => { root.driver-action(); }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        Text {
+                            text: "App";
+                            font-weight: 600;
+                        }
+                        HorizontalLayout {
+                            VerticalLayout {
+                                Text { text: "Start with Windows"; }
+                                Caption { text: "Starts hidden in the notification area."; }
+                            }
+                            Switch {
+                                checked <=> start-with-windows;
+                                toggled => { root.setting-changed("startup", self.checked); }
+                            }
+                        }
+                        HorizontalLayout {
+                            VerticalLayout {
+                                Text { text: "Add phones automatically"; }
+                                Caption { text: "Phones running LensLink or CameraPhone on your network or USB are added when found."; }
+                            }
+                            Switch {
+                                checked <=> auto-add;
+                                toggled => { root.setting-changed("autoadd", self.checked); }
+                            }
+                        }
+                        HorizontalLayout {
+                            VerticalLayout {
+                                Text { text: "Start the iPhone camera automatically"; }
+                                Caption { text: "LensLink: starts the camera when the app is open and remote start is armed."; }
+                            }
+                            Switch {
+                                checked <=> auto-start;
+                                toggled => { root.setting-changed("autostart", self.checked); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                Text { text: "Updates"; }
+                                Caption {
+                                    text: update-status != "" ? update-status : "Version " + app-version + ". New versions download in the background and install when the hub exits.";
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Button {
+                                text: "Check now";
+                                clicked => { root.check-updates(); }
+                            }
+                        }
+                    }
+                }
+                Caption {
+                    text: "Phones: LensLink (iPhone/iPad, github.com/MyNamesEMurray/LensLink) and Phone Camera (Android, from this project's releases: github.com/awan-gh/PhoneCameraHub). CameraPhone still works too.";
+                }
+            }
+
+            VerticalLayout {
+                visible: !settings-page && selected < 0;
+                width: parent.width;
+                height: parent.height;
+                alignment: center;
+                Text {
+                    text: "Add a phone to get started.";
+                    horizontal-alignment: center;
+                    font-size: 16px;
+                }
+            }
+
+            VerticalLayout {
+                visible: !settings-page && selected >= 0;
+                width: parent.width;
+                height: parent.height;
+                padding: 20px;
+                spacing: 14px;
+                // header
+                HorizontalLayout {
+                    spacing: 10px;
+                    if !renaming: Text {
+                        text: phone-name;
+                        font-size: 24px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if !renaming: Button {
+                        text: "Rename";
+                        clicked => {
+                            rename-text = phone-name;
+                            renaming = true;
+                        }
+                    }
+                    if renaming: LineEdit {
+                        text <=> rename-text;
+                        horizontal-stretch: 1;
+                        accepted(t) => { root.rename(t); renaming = false; }
+                        init => { self.focus(); }
+                    }
+                    if renaming: Button {
+                        text: "Done";
+                        primary: true;
+                        clicked => { root.rename(rename-text); renaming = false; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if is-paused: Button {
+                        text: "Connect";
+                        primary: true;
+                        clicked => { root.reconnect(); }
+                    }
+                    if !is-live: Button {
+                        text: "Put on air";
+                        primary: !is-paused;
+                        clicked => { root.go-live(); }
+                    }
+                    Button {
+                        text: "Remove";
+                        clicked => { root.remove-phone(); }
+                    }
+                }
+                Caption {
+                    text: phone-detail;
+                }
+                HorizontalLayout {
+                    spacing: 16px;
+                    VerticalLayout {
+                        spacing: 6px;
+                        // Grows with the window, 16:9, leaving room for the status column.
+                        preview := Rectangle {
+                            width: clamp((content-w - 16px) * 0.62, 320px, 1280px);
+                            height: self.width * 9 / 16;
+                            border-radius: 6px;
+                            background: #000;
+                            Text {
+                                text: preview-note;
+                                color: #bbb;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                                width: parent.width - 40px;
+                            }
+                        }
+                        HorizontalLayout {
+                            Text {
+                                text: "Show preview";
+                                vertical-alignment: center;
+                            }
+                            Rectangle { }
+                            Switch {
+                                checked <=> show-preview;
+                                toggled => { root.preview-toggled(self.checked); }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 12px;
+                        alignment: start;
+                        Card {
+                            background: status-tone == 1 ? #2fb34420 : status-tone == 2 ? #e8a31724 : status-tone == 3 ? #d1343824 : Palette.alternate-background;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                StatusDot {
+                                    tone: status-tone;
+                                    y: 16px;
+                                }
+                                Text {
+                                    text: status-text;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: "Connection";
+                                    font-weight: 600;
+                                }
+                                if address-editable: HorizontalLayout {
+                                    spacing: 8px;
+                                    addr := LineEdit {
+                                        text: address;
+                                        placeholder-text: "Phone IP address";
+                                        accepted(t) => { root.set-address(t); }
+                                    }
+                                    Button {
+                                        text: "Save";
+                                        clicked => { root.set-address(addr.text); }
+                                    }
+                                }
+                                if !address-editable: Caption {
+                                    text: address;
+                                    wrap: word-wrap;
+                                }
+                                if pin-editable: HorizontalLayout {
+                                    spacing: 8px;
+                                    pinbox := LineEdit {
+                                        text: pin;
+                                        placeholder-text: "PIN (only if CameraPhone asks for one)";
+                                        accepted(t) => { root.set-pin(t); }
+                                    }
+                                    Button {
+                                        text: "Save";
+                                        clicked => { root.set-pin(pinbox.text); }
+                                    }
+                                }
+                            }
+                        }
+                        if profiles-enabled: Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: "Camera profiles";
+                                    font-weight: 600;
+                                }
+                                if profiles.length > 0: HorizontalLayout {
+                                    spacing: 8px;
+                                    ComboBox {
+                                        model: profiles;
+                                        current-index <=> profile-index;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Button {
+                                        text: "Apply";
+                                        primary: true;
+                                        clicked => { root.profile-apply(profile-index); }
+                                    }
+                                    Button {
+                                        text: "Delete";
+                                        clicked => { root.profile-delete(profile-index); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    pname := LineEdit {
+                                        text <=> profile-name;
+                                        placeholder-text: "Name, e.g. Night softbox";
+                                        accepted(t) => { root.profile-save(t); }
+                                    }
+                                    Button {
+                                        text: "Save current";
+                                        clicked => { root.profile-save(pname.text); }
+                                    }
+                                }
+                                Caption {
+                                    text: profile-note;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+                scroll := ScrollView {
+                    vertical-stretch: 1;
+                    HorizontalLayout {
+                        width: scroll.visible-width;
+                        padding-right: 14px;
+                        spacing: 14px;
+                        VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+                            horizontal-stretch: 1;
+                            // Equal columns, whatever their content.
+                            preferred-width: 0px;
+                            for g in groups-0: GroupCard {
+                                group: g;
+                                changed(k, v, i, c) => { root.control(k, v, i, c); }
+                            }
+                        }
+                        if columns >= 2: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+                            horizontal-stretch: 1;
+                            // Equal columns, whatever their content.
+                            preferred-width: 0px;
+                            for g in groups-1: GroupCard {
+                                group: g;
+                                changed(k, v, i, c) => { root.control(k, v, i, c); }
+                            }
+                        }
+                        if columns >= 3: VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+                            horizontal-stretch: 1;
+                            // Equal columns, whatever their content.
+                            preferred-width: 0px;
+                            for g in groups-2: GroupCard {
+                                group: g;
+                                changed(k, v, i, c) => { root.control(k, v, i, c); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------- add phone dialog (overlay)
+    if confirm-open: Rectangle {
+        background: #00000080;
+        TouchArea { }
+        Card {
+            width: 420px;
+            height: cdlg.preferred-height;
+            background: Palette.background;
+            cdlg := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: confirm-title;
+                    font-size: 18px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: confirm-text;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { confirm-open = false; }
+                    }
+                    Button {
+                        text: confirm-button;
+                        primary: true;
+                        clicked => {
+                            confirm-open = false;
+                            root.confirm-accept();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if add-open: Rectangle {
+        background: #00000080;
+        TouchArea { }
+        Card {
+            width: 520px;
+            height: dlg.preferred-height;
+            background: Palette.background;
+            dlg := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: "Add a phone";
+                    font-size: 20px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Found nearby";
+                    font-weight: 600;
+                }
+                if found.length == 0: Caption {
+                    text: "Searching… Open LensLink (iPhone) or CameraPhone (Android) on the phone. Phones already in your list aren't shown.";
+                }
+                for f in found: HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        Text { text: f.name; font-weight: 600; }
+                        Caption { text: f.detail; }
+                    }
+                    Rectangle { }
+                    Button {
+                        text: "Add";
+                        clicked => { root.add-found(f.index); }
+                    }
+                }
+                Rectangle { height: 1px; background: Palette.border; }
+                Text {
+                    text: "Or add by hand";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    ComboBox {
+                        model: ["LensLink (iPhone/iPad)", "CameraPhone (Android)"];
+                        current-index <=> add-app;
+                    }
+                    ComboBox {
+                        model: ["USB cable", "Wi-Fi"];
+                        current-index <=> add-via;
+                    }
+                }
+                if add-via == 1: LineEdit {
+                    placeholder-text: "Phone IP address, e.g. 192.168.1.20";
+                    text <=> add-address;
+                }
+                if add-via == 1 && add-app == 1: LineEdit {
+                    placeholder-text: "PIN (only if CameraPhone asks for one)";
+                    text <=> add-pin;
+                }
+                if add-via == 0: Caption {
+                    text: add-app == 0 ? "Uses the first iPhone/iPad on USB (needs Apple Devices or iTunes)." : "Uses the first Android phone on USB (USB debugging on, this PC allowed).";
+                }
+                if add-error != "": Text {
+                    text: add-error;
+                    color: #d13438;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { add-open = false; }
+                    }
+                    Button {
+                        text: "Add";
+                        primary: true;
+                        clicked => { root.add-manual(add-app, add-via, add-address, add-pin); }
+                    }
+                }
+            }
+        }
+    }
+}

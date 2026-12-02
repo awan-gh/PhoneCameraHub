@@ -1,0 +1,10 @@
+target/
+dist/
+releases/
+# Android build output and the local SDK path
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
