@@ -28,7 +28,8 @@ pub fn start() {
             let mut found = scan(adb, &mut names);
             // Every ~30 s, and on the first round: the port sweep for
             // CameraPhones that the beacon and mDNS missed.
-            if round % 8 == 0 {
+            // The port sweep: every ~30 s while the window is open, every few minutes otherwise.
+            if round % 8 == 0 && (crate::ui::window_visible() || round % 40 == 0) {
                 for (name, ip, needs_pin) in camphone::sweep(Duration::from_millis(300)) {
                     if !found.iter().any(|f| f.kind == Kind::CameraPhone && !f.usb && f.addr.split(':').next() == Some(ip.as_str())) {
                         found.push(Found { kind: Kind::CameraPhone, usb: false, addr: ip, name, needs_pin });
@@ -36,7 +37,9 @@ pub fn start() {
                 }
             }
             post(UiMsg::Found(found));
-            std::thread::sleep(Duration::from_secs(4));
+            // Hidden in the tray: look less often (phones still come back on their own).
+            let pause = if crate::ui::window_visible() { 4 } else { 20 };
+            std::thread::sleep(Duration::from_secs(pause));
         }
     });
 }

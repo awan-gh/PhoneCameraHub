@@ -63,6 +63,8 @@ class Flicker(private val setExposure: (expNs: Long, iso: Int) -> Unit) {
         startExpNs = aeExpNs.coerceAtLeast(100_000L)
         baseSum = 0.0; baseCount = 0
         prev = null; hz = 0.0; improvement = 0.0
+        smoothLevel = 0.0; sinceStep = 0
+        gainFix = 1.0; calSum = 0.0; calCount = 0
         phase = Phase.Baseline
     }
 
@@ -84,8 +86,15 @@ class Flicker(private val setExposure: (expNs: Long, iso: Int) -> Unit) {
         ev = v
     }
 
+    /** Auto exposure also adds gain we can't see (the Pixel boosts after the
+     *  sensor), so ISO x shutter alone comes out too dark: measured once at
+     *  the start of the sweep and applied from then on. */
+    private var gainFix = 1.0
+    private var calSum = 0.0
+    private var calCount = 0
+
     /** ISO that gives auto exposure's brightness at shutter [exp]. */
-    private fun isoFor(exp: Long) = (startIso * startExpNs.toDouble() / exp).toInt().coerceIn(isoRange)
+    private fun isoFor(exp: Long) = (startIso * startExpNs.toDouble() / exp * gainFix).toInt().coerceIn(isoRange)
 
     fun feed(rows: FloatArray, @Suppress("UNUSED_PARAMETER") readoutNs: Long) {
         when (phase) {
@@ -156,8 +165,12 @@ class Flicker(private val setExposure: (expNs: Long, iso: Int) -> Unit) {
         if (candidateFrames > 2 && p != null) {
             scores[candidate] += movement(p, rows)
             counts[candidate]++
+            if (phase == Phase.Sweep && candidate == 0) { calSum += rows.average(); calCount++ }
         }
         if (candidateFrames < 6) return
+        if (phase == Phase.Sweep && candidate == 0 && calCount > 0 && baseLevel > 0) {
+            gainFix = (baseLevel / (calSum / calCount)).coerceIn(0.25, 8.0)
+        }
         candidate++
         candidateFrames = 0
         prev = null
@@ -188,13 +201,28 @@ class Flicker(private val setExposure: (expNs: Long, iso: Int) -> Unit) {
         phase = Phase.Run
     }
 
+    /** For diagnostics: measured brightness and the target it steers to. */
+    val level get() = smoothLevel
+    val target get() = baseLevel
+    private var smoothLevel = 0.0
+    private var sinceStep = 0
+
     private fun adjust(rows: FloatArray) {
         val level = rows.average()
         if (level < 1 || baseLevel <= 0) return
-        // Gentle steps toward auto exposure's brightness, so nothing pumps.
-        val step = (baseLevel / level).pow(0.3).coerceIn(0.9, 1.1)
-        val next = (iso * step).toInt().coerceIn(isoRange)
-        if (abs(next - iso) >= max(2, iso / 40)) {
+        // Brightness follows the scene slowly: averaged over time, small
+        // differences ignored, at most a 3 % ISO change every ~half second.
+        // Reacting to every frame made the picture pulse.
+        smoothLevel = if (smoothLevel <= 0) level else smoothLevel * 0.85 + level * 0.15
+        if (++sinceStep < 12) return
+        sinceStep = 0
+        val ratio = baseLevel / smoothLevel
+        val off = abs(ln(ratio))
+        if (off < 0.06) return
+        // Far off (a new scene, a light switched): close in quickly. Near: gently.
+        val maxStep = if (off > 0.4) 1.35 else 1.03
+        val next = (iso * ratio.pow(0.6).coerceIn(1 / maxStep, maxStep)).toInt().coerceIn(isoRange)
+        if (next != iso) {
             iso = next
             setExposure(expNs, iso)
         }

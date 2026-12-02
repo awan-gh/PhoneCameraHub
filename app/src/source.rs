@@ -299,17 +299,20 @@ fn nap(sh: &Shared, ms: u64) -> bool {
 struct Fps {
     tick: Instant,
     frames0: u64,
+    bytes0: u64,
 }
 
 impl Fps {
-    fn new(frames: u64) -> Fps {
-        Fps { tick: Instant::now(), frames0: frames }
+    fn new(frames: u64, bytes: u64) -> Fps {
+        Fps { tick: Instant::now(), frames0: frames, bytes0: bytes }
     }
-    fn report(&mut self, id: u64, frames: u64) {
+    fn report(&mut self, id: u64, frames: u64, bytes: u64) {
         if self.tick.elapsed() >= Duration::from_secs(1) {
-            let f = (frames - self.frames0) as f64 / self.tick.elapsed().as_secs_f64();
-            ev(id, SrcEv::Fps(f.round() as u32));
-            *self = Fps::new(frames);
+            let secs = self.tick.elapsed().as_secs_f64();
+            let f = (frames - self.frames0) as f64 / secs;
+            let mbps = (bytes - self.bytes0) as f64 * 8.0 / secs / 1e6;
+            ev(id, SrcEv::Fps(f.round() as u32, mbps as f32));
+            *self = Fps::new(frames, bytes);
         }
     }
 }
@@ -396,7 +399,7 @@ fn run_lenslink(id: u64, cfg: Config, hub: Arc<Hub>, sh: Arc<Shared>) {
         let auto_start = crate::ui::autostart();
         let mut hevc_fallback = false;
         let mut last_err = Instant::now() - Duration::from_secs(10);
-        let mut fps = Fps::new(video.frames);
+        let mut fps = Fps::new(video.frames, video.bytes);
         let mut got_hello = false;
         // Keep-alive, once a second like the OBS plugin, from its own thread
         // so it also flows while the phone is idle and sends nothing: the
@@ -458,7 +461,7 @@ fn run_lenslink(id: u64, cfg: Config, hub: Arc<Hub>, sh: Arc<Shared>) {
                 proto::STATE => ev(id, SrcEv::State(serde_json::from_slice(&buf).unwrap_or_default())),
                 _ => {}
             }
-            fps.report(id, video.frames);
+            fps.report(id, video.frames, video.bytes);
         };
         alive.store(false, Ordering::Relaxed);
         lock(&sh.sock).take();
@@ -530,8 +533,11 @@ fn run_cameraphone(id: u64, hub: Arc<Hub>, sh: Arc<Shared>) {
             let (sh, addr, token) = (sh.clone(), addr.clone(), cfg.token());
             std::thread::spawn(move || {
                 while !sh.stop.load(Ordering::SeqCst) && lock(&sh.cp_addr).as_deref() == Some(addr.as_str()) {
-                    if let Ok(v) = camphone::state(&addr, &token) {
-                        ev(id, SrcEv::Live(v));
+                    // Only while someone can see the hub: it just feeds the window.
+                    if crate::ui::window_visible() {
+                        if let Ok(v) = camphone::state(&addr, &token) {
+                            ev(id, SrcEv::Live(v));
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(1000));
                 }
@@ -541,7 +547,7 @@ fn run_cameraphone(id: u64, hub: Arc<Hub>, sh: Arc<Shared>) {
         ev(id, SrcEv::Connected(true));
 
         let mut last_err = Instant::now() - Duration::from_secs(10);
-        let mut fps = Fps::new(video.frames);
+        let mut fps = Fps::new(video.frames, video.bytes);
         let mut checked = Instant::now();
         let mut stream_failures = 0;
         let mut misses = 0;
@@ -554,7 +560,7 @@ fn run_cameraphone(id: u64, hub: Arc<Hub>, sh: Arc<Shared>) {
             // streams; the others keep their camera off and are checked on
             // now and then.
             if !video.on_air() {
-                fps.report(id, video.frames);
+                fps.report(id, video.frames, video.bytes);
                 if checked.elapsed() > Duration::from_secs(5) {
                     checked = Instant::now();
                     // Two misses in a row: one is just Wi-Fi power save.
@@ -619,7 +625,7 @@ fn run_cameraphone(id: u64, hub: Arc<Hub>, sh: Arc<Shared>) {
                         Err(e) => video_error(id, e, &mut last_err),
                     }
                 }
-                fps.report(id, video.frames);
+                fps.report(id, video.frames, video.bytes);
             };
             lock(&sh.sock).take();
             drop(r);

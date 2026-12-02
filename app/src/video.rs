@@ -684,6 +684,8 @@ pub struct Pipeline {
     need_key: bool,
     idle_since: Option<Instant>,
     pub frames: u64,
+    /// Compressed bytes received (for the bitrate readout).
+    pub bytes: u64,
     /// This phone's orientation fix (`Xform` bits), set from the UI.
     pub xform: Arc<std::sync::atomic::AtomicU8>,
 }
@@ -708,7 +710,7 @@ pub enum VideoError {
 
 impl Pipeline {
     pub fn new(id: u64, hub: Arc<Hub>) -> Pipeline {
-        Pipeline { id, hub, gpu: None, dec: None, codec: Codec::H264, size: (1920, 1080), need_key: true, idle_since: None, frames: 0, xform: Default::default() }
+        Pipeline { id, hub, gpu: None, dec: None, codec: Codec::H264, size: (1920, 1080), need_key: true, idle_since: None, frames: 0, bytes: 0, xform: Default::default() }
     }
 
     /// From VIDEO_CONFIG / the stream request; size 0 keeps the last hint.
@@ -739,6 +741,7 @@ impl Pipeline {
     }
 
     pub fn push(&mut self, au: &[u8], keyframe: bool, pts_ns: u64) -> std::result::Result<(), VideoError> {
+        self.bytes += au.len() as u64;
         let hub = self.hub.clone();
         let id = self.id;
         if hub.live.load(Ordering::Acquire) != id && !hub.is_shown(id) {

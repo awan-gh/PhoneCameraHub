@@ -352,6 +352,8 @@ class CameraService : Service(), CameraHost {
             .put("streaming", s.streaming).put("onAir", s.onAir)
             .put("fps", s.fps).put("mbps", s.mbps.toDouble())
             .put("flicker", flicker.describe()).put("flickerHz", flicker.hz)
+            .put("flickerLevel", flicker.level).put("flickerTarget", flicker.target)
+            .put("resultIso", engine.resultIso).put("resultExposureNs", engine.resultExposureNs)
     }
 
     private fun countFrame() {

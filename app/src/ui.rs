@@ -43,7 +43,8 @@ pub enum SrcEv {
     State(Value),
     /// Phone Camera app: its live settings.
     Live(Value),
-    Fps(u32),
+    /// Frames per second decoded, Mbit/s received.
+    Fps(u32, f32),
 }
 
 pub enum UiMsg {
@@ -56,6 +57,14 @@ pub enum UiMsg {
 }
 
 static AUTOSTART: AtomicBool = AtomicBool::new(true);
+/// The window is on screen (not hidden in the tray, not minimized).
+static VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether anyone can see the window: background work that only feeds the
+/// window (settings mirroring, frequent discovery) idles otherwise.
+pub fn window_visible() -> bool {
+    VISIBLE.load(Ordering::Relaxed)
+}
 
 pub fn autostart() -> bool {
     AUTOSTART.load(Ordering::Relaxed)
@@ -109,6 +118,7 @@ struct Src {
     config: Value,
     state: Value,
     fps: u32,
+    mbps: f32,
     status: String,
     error: Option<(String, Instant)>,
     paused: bool,
@@ -135,6 +145,7 @@ impl Src {
             config: Value::Null,
             state: Value::Null,
             fps: 0,
+            mbps: 0.0,
             status: "Connecting…".into(),
             error: None,
             paused: false,
@@ -829,7 +840,8 @@ fn refresh_detail(app: &App) {
         };
         let switching = if !app.hub.is_shown(s.src.id) { " (switching…)" } else { "" };
         let idle = if s.fps == 0 && app.hub.is_shown(s.src.id) { "  ·  idle until an app opens the webcam" } else { "" };
-        (format!("On air{switching}  ·  {what}  ·  {} fps{idle}", s.fps), 1)
+        let rate = if s.mbps > 0.05 { format!("  ·  {:.1} Mb/s", s.mbps) } else { String::new() };
+        (format!("On air{switching}  ·  {what}  ·  {} fps{rate}{idle}", s.fps), 1)
     };
     let text = match &s.error {
         Some((e, t)) if t.elapsed() < Duration::from_secs(10) => format!("{text}\n⚠ {e}"),
@@ -956,9 +968,17 @@ fn sync_preview(app: &App) {
     ctl.enabled.store(ui.get_show_preview(), Ordering::Relaxed);
     ctl.visible.store(show, Ordering::Relaxed);
     let show = show && has_video;
+    VISIBLE.store(app.visible && !minimized, Ordering::Relaxed);
+    let was_shown = unsafe { IsWindowVisible(app.preview_hwnd).as_bool() };
     unsafe {
         let flags = SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
         let _ = SetWindowPos(app.preview_hwnd, Some(HWND_TOP), x, y, w, h, flags);
+    }
+    if was_shown && !show {
+        // The area the video window covered was never drawn by the app:
+        // repaint it now or what's behind the window shows through briefly.
+        ui.set_preview_repaint(!ui.get_preview_repaint());
+        ui.window().request_redraw();
     }
 }
 
@@ -1440,6 +1460,7 @@ fn driver_action(app: &mut App) {
 fn show_window(app: &mut App) {
     let _ = app.ui.show();
     app.visible = true;
+    refresh_all(app);
     unsafe {
         if IsIconic(app.main_hwnd).as_bool() {
             let _ = ShowWindow(app.main_hwnd, SW_RESTORE);
@@ -1507,7 +1528,10 @@ fn on_src(app: &mut App, id: u64, e: SrcEv) {
             s.state = st;
             controls = true;
         }
-        SrcEv::Fps(f) => s.fps = f,
+        SrcEv::Fps(f, m) => {
+            s.fps = f;
+            s.mbps = m;
+        }
         SrcEv::Live(v) => {
             // Mirror what the phone reports, except a control being moved here.
             let busy = |k: &str| app.touched.get(k).is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
@@ -1537,6 +1561,18 @@ fn on_src(app: &mut App, id: u64, e: SrcEv) {
     }
     if save {
         save_settings(app);
+    }
+    if !app.visible {
+        // Nobody sees the window: skip the redraws (the tray tip is kept current).
+        let live = app.hub.live.load(Ordering::Relaxed);
+        if let Some(s) = app.sources.iter().find(|s| s.src.id == live) {
+            let tip = if s.connected { format!("Phone Camera Hub: {} on air", s.name()) } else { "Phone Camera Hub".to_string() };
+            tray::set_tip(app.msg_hwnd, app.icon, &tip);
+        }
+        if controls {
+            app.layout_sig.clear();
+        }
+        return;
     }
     refresh_list(app);
     if is_sel {

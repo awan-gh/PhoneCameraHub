@@ -186,6 +186,8 @@ export component AppWindow inherits Window {
     out property <int> columns: content-w >= 1080px ? 3 : content-w >= 600px ? 2 : 1;
     in-out property <bool> show-preview: true;
     in property <string> preview-note;
+    // Flipped when the native video window hides, so the panel under it repaints at once.
+    in property <bool> preview-repaint;
     callback rename(string);
     callback go-live();
     callback reconnect();
@@ -511,7 +513,7 @@ export component AppWindow inherits Window {
                             width: clamp((content-w - 16px) * 0.62, 320px, 1280px);
                             height: self.width * 9 / 16;
                             border-radius: 6px;
-                            background: #000;
+                            background: preview-repaint ? #010101 : #000;
                             Text {
                                 text: preview-note;
                                 color: #bbb;
