@@ -9,8 +9,8 @@ the apps noticing.
   over Wi-Fi (found by itself) or USB (Apple Devices / iTunes installed).
 - **Android**: **Phone Camera**, the companion app in [`android/`](android/)
   (APK on the [releases page](https://github.com/awan-gh/PhoneCameraHub/releases)),
-  over Wi-Fi with no PIN or setup. The older
-  [CameraPhone](https://github.com/ViniciusCostaGrillo/cameraphone) app works too.
+  over Wi-Fi with no PIN or setup. "Search now" in the hub finds phones on
+  the network, so no IP address needs typing.
 
 The heavy work happens on the phones: they encode H.264/HEVC in hardware,
 and the Android app also does green screen, colour, rotation and

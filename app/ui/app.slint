@@ -174,10 +174,6 @@ export component AppWindow inherits Window {
     in property <bool> connected;
     in property <string> address;
     in property <bool> address-editable;
-    // CameraPhone over Wi-Fi: the PIN, when the app asks for one.
-    in property <bool> pin-editable;
-    in property <string> pin;
-    callback set-pin(string);
     in property <[Group]> groups-0;
     in property <[Group]> groups-1;
     in property <[Group]> groups-2;
@@ -201,6 +197,9 @@ export component AppWindow inherits Window {
     in property <bool> profiles-enabled;
     callback profile-apply(int);
     callback profile-save(string);
+    // Saves the current settings into the chosen profile (after an "Overwrite?" click).
+    callback profile-overwrite(int);
+    in-out property <bool> overwrite-armed: false;
     callback profile-delete(int);
     // Confirmation dialog for anything that deletes.
     in-out property <bool> confirm-open;
@@ -233,8 +232,10 @@ export component AppWindow inherits Window {
     in-out property <string> add-address;
     in property <string> add-error;
     callback add-found(int);
-    in-out property <string> add-pin;
-    callback add-manual(int, int, string, string);
+    callback add-manual(int, int, string);
+    // Look for phones right away (USB, Wi-Fi beacon, mDNS and a sweep of this network).
+    callback search-now();
+    in-out property <bool> searching: false;
 
     // ---- where the native preview window goes (logical px)
     out property <length> pv-x: preview.absolute-position.x;
@@ -431,7 +432,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 Caption {
-                    text: "Phones: LensLink (iPhone/iPad, github.com/MyNamesEMurray/LensLink) and Phone Camera (Android, from this project's releases: github.com/awan-gh/PhoneCameraHub). CameraPhone still works too.";
+                    text: "Phones: LensLink (iPhone/iPad, github.com/MyNamesEMurray/LensLink) and Phone Camera (Android, from this project's releases: github.com/awan-gh/PhoneCameraHub).";
                 }
             }
 
@@ -577,18 +578,6 @@ export component AppWindow inherits Window {
                                     text: address;
                                     wrap: word-wrap;
                                 }
-                                if pin-editable: HorizontalLayout {
-                                    spacing: 8px;
-                                    pinbox := LineEdit {
-                                        text: pin;
-                                        placeholder-text: "PIN (only if CameraPhone asks for one)";
-                                        accepted(t) => { root.set-pin(t); }
-                                    }
-                                    Button {
-                                        text: "Save";
-                                        clicked => { root.set-pin(pinbox.text); }
-                                    }
-                                }
                             }
                         }
                         if profiles-enabled: Card {
@@ -605,11 +594,30 @@ export component AppWindow inherits Window {
                                         model: profiles;
                                         current-index <=> profile-index;
                                         horizontal-stretch: 1;
+                                        selected => { root.overwrite-armed = false; }
                                     }
                                     Button {
                                         text: "Apply";
                                         primary: true;
                                         clicked => { root.profile-apply(profile-index); }
+                                    }
+                                    // First click asks, second click saves over the chosen profile.
+                                    Button {
+                                        text: root.overwrite-armed ? "Overwrite?" : "Save";
+                                        clicked => {
+                                            if root.overwrite-armed {
+                                                root.overwrite-armed = false;
+                                                root.profile-overwrite(profile-index);
+                                            } else {
+                                                root.overwrite-armed = true;
+                                            }
+                                        }
+                                    }
+                                    // Not confirmed within 4 s: back to "Save".
+                                    Timer {
+                                        interval: 4s;
+                                        running: root.overwrite-armed;
+                                        triggered => { root.overwrite-armed = false; }
                                     }
                                     Button {
                                         text: "Delete";
@@ -624,7 +632,7 @@ export component AppWindow inherits Window {
                                         accepted(t) => { root.profile-save(t); }
                                     }
                                     Button {
-                                        text: "Save current";
+                                        text: "Save as new";
                                         clicked => { root.profile-save(pname.text); }
                                     }
                                 }
@@ -737,12 +745,23 @@ export component AppWindow inherits Window {
                     font-size: 20px;
                     font-weight: 600;
                 }
-                Text {
-                    text: "Found nearby";
-                    font-weight: 600;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Found nearby";
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { }
+                    Button {
+                        text: root.searching ? "Searching…" : "Search now";
+                        enabled: !root.searching;
+                        clicked => { root.search-now(); }
+                    }
                 }
                 if found.length == 0: Caption {
-                    text: "Searching… Open LensLink (iPhone) or Phone Camera (Android) on the phone. Phones already in your list aren't shown.";
+                    text: "Searching… No pairing needed: open the app on the phone, on the same Wi-Fi as this PC, and it appears here.\n• Android: the Phone Camera app (PhoneCamera-Android APK from github.com/awan-gh/PhoneCameraHub/releases).\n• iPhone/iPad: LensLink.\nPhones already in your list aren't shown.";
+                    wrap: word-wrap;
                 }
                 for f in found: HorizontalLayout {
                     spacing: 10px;
@@ -776,10 +795,6 @@ export component AppWindow inherits Window {
                     placeholder-text: "Phone IP address, e.g. 192.168.1.20";
                     text <=> add-address;
                 }
-                if add-via == 1 && add-app == 1: LineEdit {
-                    placeholder-text: "PIN (only if CameraPhone asks for one)";
-                    text <=> add-pin;
-                }
                 if add-via == 0: Caption {
                     text: add-app == 0 ? "Uses the first iPhone/iPad on USB (needs Apple Devices or iTunes)." : "Uses the first Android phone on USB (needs USB debugging on and adb: the Android SDK platform-tools, found via ANDROID_HOME).";
                 }
@@ -798,7 +813,7 @@ export component AppWindow inherits Window {
                     Button {
                         text: "Add";
                         primary: true;
-                        clicked => { root.add-manual(add-app, add-via, add-address, add-pin); }
+                        clicked => { root.add-manual(add-app, add-via, add-address); }
                     }
                 }
             }

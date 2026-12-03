@@ -28,7 +28,7 @@ impl Kind {
     pub fn app_name(self) -> &'static str {
         match self {
             Kind::LensLink => "LensLink",
-            Kind::CameraPhone => "CameraPhone",
+            Kind::CameraPhone => "Phone Camera",
         }
     }
 }
@@ -60,8 +60,6 @@ pub struct Config {
     pub addr: String,
     /// The user's name for this phone; empty = the name the phone reports.
     pub name: String,
-    /// CameraPhone Wi-Fi PIN; empty = none (the app's default).
-    pub pin: String,
     /// The name the phone last reported: finds it again when its Wi-Fi
     /// address changes.
     pub model: String,
@@ -74,7 +72,7 @@ pub struct Config {
 
 impl Config {
     pub fn new(kind: Kind, usb: bool, addr: &str) -> Config {
-        Config { kind, usb, addr: addr.into(), name: String::new(), pin: String::new(), model: String::new(), xform: 0, profiles: Value::Array(Vec::new()), cp: CpFormat::default() }
+        Config { kind, usb, addr: addr.into(), name: String::new(), model: String::new(), xform: 0, profiles: Value::Array(Vec::new()), cp: CpFormat::default() }
     }
 
     pub fn to_json(&self) -> Value {
@@ -84,7 +82,6 @@ impl Config {
             "profiles": self.profiles,
         });
         if self.kind == Kind::CameraPhone {
-            v["pin"] = json!(self.pin);
             v["cp"] = json!({"lens": self.cp.lens, "w": self.cp.w, "h": self.cp.h, "fps": self.cp.fps, "hevc": self.cp.hevc, "bitrate": self.cp.bitrate});
         }
         v
@@ -102,7 +99,6 @@ impl Config {
             usb: v["usb"].as_bool()?,
             addr: v["addr"].as_str().unwrap_or("").into(),
             name: v["name"].as_str().unwrap_or("").into(),
-            pin: v["pin"].as_str().unwrap_or("").into(),
             model: v["model"].as_str().unwrap_or("").into(),
             xform: v["xform"].as_u64().unwrap_or(0) as u8 & 15,
             profiles: if v["profiles"].is_array() { v["profiles"].clone() } else { Value::Array(Vec::new()) },
@@ -117,8 +113,9 @@ impl Config {
         })
     }
 
+    /// Phone Camera has no PIN; the protocol still carries a token.
     fn token(&self) -> String {
-        if self.usb || self.pin.trim().is_empty() { camphone::USB_TOKEN.into() } else { self.pin.trim().into() }
+        camphone::USB_TOKEN.into()
     }
 }
 
@@ -211,12 +208,6 @@ impl Source {
     /// keeps going), so remember the new side without re-requesting.
     pub fn note_lens(&self, lens: &str) {
         lock(&self.sh.cfg).cp.lens = lens.to_string();
-    }
-
-    /// CameraPhone: the Wi-Fi PIN (takes effect on the next connection).
-    pub fn set_pin(&self, pin: &str) {
-        lock(&self.sh.cfg).pin = pin.trim().to_string();
-        self.sh.paused.store(false, Ordering::SeqCst);
     }
 
     pub fn set_profiles(&self, p: Value) {
@@ -509,6 +500,9 @@ fn run_cameraphone(id: u64, hub: Arc<Hub>, sh: Arc<Shared>) {
         let attempt = (|| {
             let addr = resolve_cp(&cfg)?;
             let caps = camphone::capabilities(&addr, &cfg.token())?;
+            if caps["app"] != "PhoneCamera" {
+                return Err("This phone runs the older CameraPhone app, which the hub no longer supports. Install Phone Camera (PhoneCamera-Android APK from github.com/awan-gh/PhoneCameraHub/releases).".to_string());
+            }
             Ok::<_, String>((addr, caps))
         })();
         let (addr, caps) = match attempt {
@@ -528,8 +522,8 @@ fn run_cameraphone(id: u64, hub: Arc<Hub>, sh: Arc<Shared>) {
         *lock(&sh.cp_addr) = Some(addr.clone());
         let name = caps["deviceModel"].as_str().unwrap_or("").to_string();
         ev(id, SrcEv::Hello { name, standby: false, armed: true, screen: false });
-        // Our own Phone Camera app reports its live settings: mirror them.
-        if caps["app"] == "PhoneCamera" {
+        // The app reports its live settings: mirror them.
+        {
             let (sh, addr, token) = (sh.clone(), addr.clone(), cfg.token());
             std::thread::spawn(move || {
                 while !sh.stop.load(Ordering::SeqCst) && lock(&sh.cp_addr).as_deref() == Some(addr.as_str()) {

@@ -16,13 +16,18 @@ class Segmenter(private val rotation: () -> Int, private val onMask: (ByteArray,
         SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.STREAM_MODE).build()
     )
     @Volatile private var busy = false
+    private var lastRun = 0L
     /** Last mask, for smoothing over time (edges otherwise fizz frame to frame). */
     private var prev: FloatArray? = null
 
     /** Takes [img] (and closes it) unless a frame is still being segmented; false then. */
     fun offer(img: Image): Boolean {
-        if (busy) return false
+        // At most RATE masks a second: the edge refinement on the GPU follows the
+        // live picture in between, and running flat out costs over a CPU core.
+        val now = System.nanoTime()
+        if (busy || now - lastRun < 1_000_000_000L / RATE) return false
         busy = true
+        lastRun = now
         client.process(InputImage.fromMediaImage(img, rotation()))
             .addOnSuccessListener { m ->
                 val buf = m.buffer.order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -53,4 +58,6 @@ class Segmenter(private val rotation: () -> Int, private val onMask: (ByteArray,
     }
 
     fun close() = client.close()
+
+    private companion object { const val RATE = 15 }
 }

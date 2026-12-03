@@ -347,6 +347,27 @@ fn strs(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+/// "  ·  Battery 80% (charging)  ·  38 °C  ·  phone hot (serious)": from our app's
+/// live state, or LensLink's STATE (battery percent and iOS thermal state only).
+fn power_text(s: &Src) -> String {
+    let v = if s.live["battery"].is_number() { &s.live } else { &s.state };
+    let mut out = String::new();
+    if let Some(b) = v["battery"].as_f64() {
+        // LensLink documents "percent" without a scale: take 0..1 as a fraction.
+        // Our app sends whole percents (1 = 1%); only a 0..1 value with a fraction is a fraction.
+        let pct = if b < 1.0 && b.fract() != 0.0 { b * 100.0 } else { b };
+        let charging = if v["charging"] == true { " (charging)" } else { "" };
+        out += &format!("  ·  Battery {pct:.0}%{charging}");
+    }
+    if let Some(t) = v["tempC"].as_f64().filter(|t| *t > 0.0) {
+        out += &format!("  ·  {t:.0} °C");
+    }
+    if let Some(th) = v["thermal"].as_str().filter(|t| !matches!(*t, "nominal" | "none" | "")) {
+        out += &format!("  ·  phone hot ({th})");
+    }
+    out
+}
+
 fn num(v: &Value, k: &str, d: f64) -> f64 {
     v[k].as_f64().unwrap_or(d)
 }
@@ -530,29 +551,10 @@ fn cp_groups(s: &Src, vals: &mut HashMap<String, Vec<String>>) -> (GroupList, Gr
     let lens = cp_lens(s);
     let v = &s.cp;
     let mut r = Rows { vals };
-    let ours = caps["app"] == "PhoneCamera";
 
-    // CameraPhone can only open the cameras Android lists for apps (one
-    // per side); the other entries are physical sub-cameras it silently
-    // replaces with the first one. So: the first lens of each side.
-    let mut sides = std::collections::HashSet::new();
-    let lenses: Vec<(String, String)> = caps["lenses"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|l| sides.insert(l["facing"].as_str().unwrap_or("").to_string()))
-                .map(|l| {
-                    let id = l["id"].as_str().unwrap_or("").to_string();
-                    let facing = l["facing"].as_str().unwrap_or("lens");
-                    let label = l["label"].as_str().filter(|s| !s.is_empty()).map(|s| format!("{s} ({facing})")).unwrap_or_else(|| format!("{facing} {id}"));
-                    (label, id)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let mut cam = Vec::new();
-    if ours {
-        // Our app reaches each physical lens by zoom: list them as lenses.
+    {
+        // The app reaches each physical lens by zoom: list them as lenses.
         let back_min = caps["lenses"].as_array().and_then(|a| a.iter().find(|l| l["facing"] == "back")).map_or(1.0, |l| num(l, "minZoom", 1.0));
         let mut items = Vec::new();
         if back_min < 0.95 {
@@ -575,8 +577,6 @@ fn cp_groups(s: &Src, vals: &mut HashMap<String, Vec<String>>) -> (GroupList, Gr
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
         cam.push(r.choice("cp.lens", "Lens", &items, &cur));
-    } else if lenses.len() > 1 {
-        cam.push(r.choice("cp.lens", "Lens", &lenses, &cfg.cp.lens));
     }
     // Our app reaches the ultra wide by zooming below 1x.
     let min_zoom = num(&lens, "minZoom", 1.0).clamp(0.1, 1.0);
@@ -584,48 +584,75 @@ fn cp_groups(s: &Src, vals: &mut HashMap<String, Vec<String>>) -> (GroupList, Gr
     if max_zoom > min_zoom {
         cam.push(slider("cp.zoom", "Zoom", v.zoom, min_zoom, max_zoom, 0.1, 1, "×"));
     }
-    let has_flash = if ours { lens["hasFlash"] == true } else { lens["facing"] != "front" };
-    if has_flash {
+    if lens["hasFlash"] == true {
         cam.push(switch("cp.torch", "Flashlight", v.torch));
     }
-    if ours {
-        cam.push(switch("cp.green", "Green screen (done on the phone)", s.live["greenScreen"] == true));
-        cam.push(switch("cp.stab", "Stabilization", s.live["stabilization"] == true));
+    // What this phone's camera can do (older app versions don't say: assume yes).
+    let manual = lens["manualSensor"] != false;
+    {
+        // Background effects, done on the phone's GPU.
+        let mut modes = pairs(&[("Off", "off"), ("Green screen", "green")]);
+        if caps["portrait"] == true {
+            modes.push(("Portrait blur".into(), "blur".into()));
+        }
+        let blur = num(&s.live, "blur", 0.0);
+        let mode = if s.live["greenScreen"] == true { "green" } else if blur > 0.0 { "blur" } else { "off" };
+        cam.push(r.choice("cp.bg", "Background (done on the phone)", &modes, mode));
+        if mode == "blur" {
+            cam.push(slider("cp.blur", "Blur strength", blur, 1.0, 100.0, 1.0, 0, ""));
+        }
+        if caps["stabilization"] != false {
+            cam.push(switch("cp.stab", "Stabilization", s.live["stabilization"] == true));
+        }
     }
 
-    let mut image = vec![slider("cp.ev", "Exposure", v.ev, -12.0, 12.0, 1.0, 0, "")];
+    let mut image = Vec::new();
     let (imin, imax) = (num(&lens, "isoMin", 100.0), num(&lens, "isoMax", 3200.0));
-    image.push(switch("cp.exp_auto", "Auto exposure", v.exposure_auto));
-    if !v.exposure_auto && imax > imin {
+    if manual {
+        image.push(switch("cp.exp_auto", "Auto exposure", v.exposure_auto));
+    }
+    // Exposure compensation steers auto exposure: only shown while it's on.
+    if v.exposure_auto || !manual {
+        image.push(slider("cp.ev", "Brightness (auto exposure aims for)", v.ev, -12.0, 12.0, 1.0, 0, ""));
+    }
+    if manual && !v.exposure_auto && imax > imin {
         image.push(slider("cp.iso", "ISO", v.iso.clamp(imin, imax), imin, imax, 10.0, 0, ""));
         let items = shutter_items(num(&lens, "expMinNs", 0.0) / 1e9, num(&lens, "expMaxNs", 0.0) / 1e9);
         if !items.is_empty() {
             image.push(r.choice("cp.shutter", "Shutter", &items, &v.shutter));
         }
     }
-    if ours && v.exposure_auto {
+    if v.exposure_auto || !manual {
         image.push(switch("cp.lock", "Lock exposure & colour (stops brightness pumping)", s.live["lock"] == true));
     }
-    if ours {
-        let opts = pairs(&[("Any light (measures LED panels too)", "any"), ("Mains (auto 50/60 Hz)", "auto"), ("50 Hz", "50"), ("60 Hz", "60"), ("Off", "off")]);
+    {
+        let mut opts = pairs(&[("Any light (measures LED panels too)", "any"), ("Mains (auto 50/60 Hz)", "auto"), ("50 Hz", "50"), ("60 Hz", "60"), ("Off", "off")]);
+        if !manual {
+            // Any light sets the shutter by hand.
+            opts.remove(0);
+        }
         image.push(r.choice("cp.flicker", "Anti-flicker", &opts, s.live["antibanding"].as_str().unwrap_or("auto")));
         if s.live["antibanding"] == "any" {
             if let Some(f) = s.live["flicker"].as_str().filter(|f| !f.is_empty()) {
                 image.push(note(f));
             }
+            // Still rolling, or the lights changed: measure the light again, or fine-tune by hand.
+            image.push(buttons("cp.flicker_again", &["Measure again"], true));
+            let exp_ms = num(&s.live, "flickerExpNs", 0.0) / 1e6;
+            if exp_ms > 0.0 {
+                let max_ms = (num(&s.live, "flickerMaxNs", 16_666_666.0) / 1e6).max(2.5);
+                image.push(slider("cp.flicker_shutter", &format!("Fine-tune shutter (1/{:.0} s)", 1000.0 / exp_ms), exp_ms, 2.0, max_ms, 0.02, 2, " ms"));
+                image.push(note("Slide slowly until the rolling lines stop; brightness follows by itself."));
+            }
         }
     }
-    // CameraPhone has no anti-flicker setting: Android's auto exposure
-    // avoids mains flicker by itself, a manual shutter doesn't.
-    image.push(note(if ours {
-        "Anti-flicker works with auto exposure. Manually, use 1/100 s under 50 Hz lights or 1/120 s under 60 Hz."
-    } else if v.exposure_auto {
-        "Anti-flicker: automatic while exposure is on auto."
-    } else {
-        "Anti-flicker: use 1/100 s under 50 Hz lights or 1/120 s under 60 Hz. Manual exposure may run at 30 fps (CameraPhone doesn't set the frame rate then)."
-    }));
-    image.push(switch("cp.focus_auto", "Autofocus", v.focus_auto));
-    if !v.focus_auto {
+    image.push(note("Anti-flicker works with auto exposure. Manually, use 1/100 s under 50 Hz lights or 1/120 s under 60 Hz."));
+    // A fixed-focus lens has nothing to set.
+    let focusable = num(&lens, "minFocus", 1.0) > 0.0;
+    if focusable {
+        image.push(switch("cp.focus_auto", "Autofocus", v.focus_auto));
+    }
+    if focusable && !v.focus_auto {
         // Diopters: 0 = infinity, 10 = 10 cm.
         image.push(slider("cp.focus", "Focus distance", v.focus, 0.0, 10.0, 0.1, 1, ""));
     }
@@ -665,14 +692,18 @@ fn cp_groups(s: &Src, vals: &mut HashMap<String, Vec<String>>) -> (GroupList, Gr
     }
     video.push(r.choice("cp.fps", "Frame rate", &fps, &cfg.cp.fps.to_string()));
     video.push(r.choice("cp.codec", "Codec", &codecs, if cfg.cp.hevc { "hevc" } else { "h264" }));
-    if ours {
+    {
         let rates = pairs(&[("Automatic", "0"), ("6 Mbit/s", "6000"), ("10 Mbit/s", "10000"), ("14 Mbit/s", "14000"), ("20 Mbit/s", "20000"), ("30 Mbit/s", "30000")]);
         video.push(r.choice("cp.bitrate", "Bitrate", &rates, &cfg.cp.bitrate.to_string()));
     }
     video.push(note("Changing these restarts the phone's stream (a second or two)."));
     let mut right = vec![("Video".into(), video)];
-    if ours && caps["look"] == true {
-        let wbs = pairs(&[("Auto", "auto"), ("Daylight", "daylight"), ("Cloudy", "cloudy"), ("Shade", "shade"), ("Tungsten", "tungsten"), ("Fluorescent", "fluorescent")]);
+    if caps["look"] == true {
+        let mut wbs = pairs(&[("Auto", "auto"), ("Daylight", "daylight"), ("Cloudy", "cloudy"), ("Shade", "shade"), ("Tungsten", "tungsten"), ("Fluorescent", "fluorescent")]);
+        // Only the presets this camera has.
+        if let Some(have) = lens["awb"].as_array() {
+            wbs.retain(|(_, v)| v == "auto" || have.iter().any(|h| h == v.as_str()));
+        }
         let l = &s.live;
         let color = vec![
             r.choice("cp.awb", "White balance", &wbs, l["awb"].as_str().unwrap_or("auto")),
@@ -735,7 +766,9 @@ fn apply_controls(app: &mut App) {
     let sig: Vec<String> = left
         .iter()
         .chain(right.iter())
-        .flat_map(|(t, rows)| std::iter::once(t.clone()).chain(rows.iter().map(|r| format!("{}:{}:{}", r.key, r.kind, r.label))))
+        // Which rows, not what they say: changing text (status notes, live
+        // labels) updates in place; a rebuild would scroll the panel to the top.
+        .flat_map(|(t, rows)| std::iter::once(t.clone()).chain(rows.iter().map(|r| format!("{}:{}", r.key, r.kind))))
         .collect();
     let busy = |k: &str, touched: &HashMap<String, Instant>| touched.get(k).is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
     let sig: Vec<String> = std::iter::once(app.ncols.to_string()).chain(sig).collect();
@@ -841,7 +874,7 @@ fn refresh_detail(app: &App) {
         let switching = if !app.hub.is_shown(s.src.id) { " (switching…)" } else { "" };
         let idle = if s.fps == 0 && app.hub.is_shown(s.src.id) { "  ·  idle until an app opens the webcam" } else { "" };
         let rate = if s.mbps > 0.05 { format!("  ·  {:.1} Mb/s", s.mbps) } else { String::new() };
-        (format!("On air{switching}  ·  {what}  ·  {} fps{rate}{idle}", s.fps), 1)
+        (format!("On air{switching}  ·  {what}  ·  {} fps{rate}{idle}{}", s.fps, power_text(s)), 1)
     };
     let text = match &s.error {
         Some((e, t)) if t.elapsed() < Duration::from_secs(10) => format!("{text}\n⚠ {e}"),
@@ -855,12 +888,6 @@ fn refresh_detail(app: &App) {
     ui.set_is_live(live);
     ui.set_is_paused(s.paused || s.disconnected);
     ui.set_connected(s.connected);
-    // Only the old CameraPhone app has a PIN; our Phone Camera app doesn't.
-    let pin_editable = s.kind == Kind::CameraPhone && !s.usb && s.state["app"] != "PhoneCamera";
-    ui.set_pin_editable(pin_editable);
-    if pin_editable {
-        ui.set_pin(s.src.config().pin.into());
-    }
     ui.set_address_editable(!s.usb);
     ui.set_address(if s.usb {
         format!("USB cable{}", if s.addr.is_empty() { " (first phone found)".into() } else { format!(" · {}", s.addr) }).into()
@@ -898,11 +925,28 @@ fn refresh_driver(app: &App) {
 
 /// Phones discovery found that aren't in the list (the same phone on USB
 /// and Wi-Fi counts once: both apps let only one connection stream).
+/// The host part of a Wi-Fi address ("192.168.1.20:4748" -> "192.168.1.20").
+fn host(addr: &str) -> &str {
+    addr.rsplit_once(':').map_or(addr, |(h, _)| h).trim()
+}
+
+/// The name of another phone in the list already at Wi-Fi address `addr`
+/// (one IP is one device, whichever app it runs).
+fn ip_taken(app: &App, addr: &str, except: Option<usize>) -> Option<String> {
+    let h = host(addr);
+    app.sources
+        .iter()
+        .enumerate()
+        .find(|(i, s)| Some(*i) != except && !s.usb && !h.is_empty() && host(&s.addr) == h)
+        .map(|(_, s)| s.name())
+}
+
 fn new_found(app: &App, list: &[Found]) -> Vec<Found> {
     let mut names = std::collections::HashSet::new();
     list.iter()
         // A PC on two networks can hear the same phone twice.
         .filter(|f| f.name.is_empty() || names.insert((f.kind.app_name(), f.usb, f.name.clone())))
+        .filter(|f| f.usb || ip_taken(app, &f.addr, None).is_none())
         .filter(|f| {
             !app.sources.iter().any(|s| {
                 s.kind == f.kind
@@ -923,10 +967,9 @@ fn refresh_found(app: &App) {
             index: i as i32,
             name: if f.name.is_empty() { "Phone".into() } else { f.name.as_str().into() },
             detail: format!(
-                "{} · {}{}",
+                "{} · {}",
                 if f.usb { "USB".to_string() } else { format!("{} · Wi-Fi", f.addr) },
                 f.kind.app_name(),
-                if f.needs_pin { " · needs its PIN: add it by hand below" } else { "" }
             )
             .into(),
         })
@@ -1294,11 +1337,23 @@ fn cp_control(app: &mut App, sel: usize, k: &str, v: f64, choice: Option<String>
     let s = &mut app.sources[sel];
     let mut fmt = s.src.config().cp;
     let mut relayout = false;
-    let ours = s.state["app"] == "PhoneCamera";
     match k {
-        "green" => {
-            s.live["greenScreen"] = json!(on);
-            s.src.patch(json!({"greenScreen": on}));
+        "bg" => {
+            let Some(c) = choice else { return };
+            let blur = match c.as_str() {
+                "blur" => Some(num(&s.live, "blur", 0.0).round() as i64).filter(|b| *b > 0).unwrap_or(60),
+                "green" => num(&s.live, "blur", 0.0).round() as i64,
+                _ => 0,
+            };
+            s.live["greenScreen"] = json!(c == "green");
+            s.live["blur"] = json!(blur);
+            s.src.patch(json!({"greenScreen": c == "green", "blur": blur}));
+            relayout = true;
+        }
+        "blur" => {
+            let n = v.round().clamp(1.0, 100.0) as i64;
+            s.live["blur"] = json!(n);
+            s.src.patch(json!({"blur": n}));
         }
         "stab" => {
             s.live["stabilization"] = json!(on);
@@ -1321,7 +1376,7 @@ fn cp_control(app: &mut App, sel: usize, k: &str, v: f64, choice: Option<String>
             relayout = true;
         }
         // Our app switches lens inside the running stream ("side@zoom").
-        "lens" if ours => {
+        "lens" => {
             let Some(c) = choice else { return };
             let (facing, zoom) = c.split_once('@').unwrap_or((c.as_str(), "1"));
             let zoom: f64 = zoom.parse().unwrap_or(1.0);
@@ -1342,6 +1397,15 @@ fn cp_control(app: &mut App, sel: usize, k: &str, v: f64, choice: Option<String>
             let n = v.round() as i64;
             s.live[k] = json!(n);
             s.src.patch(json!({ k: n }));
+        }
+        "flicker_shutter" => {
+            s.live["flickerExpNs"] = json!((v * 1e6) as i64);
+            s.src.patch(json!({"flickerShutterNs": (v * 1e6) as i64}));
+        }
+        "flicker_again" => {
+            s.live["flicker"] = json!("");
+            s.src.patch(json!({"flickerRemeasure": true}));
+            relayout = true;
         }
         "look_reset" => {
             for f in ["warmth", "tint", "saturation", "contrast", "hue"] {
@@ -1365,11 +1429,8 @@ fn cp_control(app: &mut App, sel: usize, k: &str, v: f64, choice: Option<String>
         "exp_auto" => {
             s.cp.exposure_auto = on;
             relayout = true;
-            if on && ours {
+            if on {
                 s.src.patch(json!({"aeAuto": true}));
-            } else if on {
-                // CameraPhone has no "auto" value: a fresh stream starts on auto exposure.
-                s.src.restart_stream();
             } else {
                 let d: f64 = s.cp.shutter.parse().unwrap_or(60.0);
                 s.src.patch(json!({"iso": s.cp.iso.round() as i64, "shutterNs": (1e9 / d) as i64}));
@@ -1396,14 +1457,10 @@ fn cp_control(app: &mut App, sel: usize, k: &str, v: f64, choice: Option<String>
             s.cp.focus = (v * 10.0).round() / 10.0;
             s.src.patch(json!({"focus": s.cp.focus.max(0.1)}));
         }
-        "lens" | "res" | "fps" | "codec" | "bitrate" => {
+        "res" | "fps" | "codec" | "bitrate" => {
             let Some(c) = choice else { return };
             match k {
                 "bitrate" => fmt.bitrate = c.parse().unwrap_or(0),
-                "lens" => {
-                    fmt.lens = c;
-                    s.cp = CpVals::default();
-                }
                 "res" => {
                     let mut it = c.split('x').filter_map(|n| n.parse().ok());
                     if let (Some(w), Some(h)) = (it.next(), it.next()) {
@@ -1536,7 +1593,8 @@ fn on_src(app: &mut App, id: u64, e: SrcEv) {
             // Mirror what the phone reports, except a control being moved here.
             let busy = |k: &str| app.touched.get(k).is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
             let c = &mut s.cp;
-            let old = (c.exposure_auto, c.focus_auto, s.live["greenScreen"].clone(), s.live["antibanding"].clone(), s.live["facing"].clone());
+            let shape = |l: &Value| (l["greenScreen"].clone(), l["blur"].as_f64().unwrap_or(0.0) > 0.0, l["antibanding"].clone(), l["facing"].clone());
+            let old = (c.exposure_auto, c.focus_auto, shape(&s.live));
             if !busy("cp.zoom") { c.zoom = num(&v, "zoom", c.zoom); }
             if !busy("cp.ev") { c.ev = num(&v, "ev", c.ev); }
             if !busy("cp.iso") { c.iso = num(&v, "iso", c.iso); }
@@ -1555,7 +1613,7 @@ fn on_src(app: &mut App, id: u64, e: SrcEv) {
                     s.src.note_lens(f);
                 }
             }
-            controls = old != (c.exposure_auto, c.focus_auto, v["greenScreen"].clone(), v["antibanding"].clone(), v["facing"].clone()) || is_sel;
+            controls = old != (c.exposure_auto, c.focus_auto, shape(&v)) || is_sel;
             s.live = v;
         }
     }
@@ -1578,6 +1636,8 @@ fn on_src(app: &mut App, id: u64, e: SrcEv) {
     if is_sel {
         refresh_detail(app);
         if controls {
+            // Connecting shows the profiles card (it needs a live phone).
+            refresh_profiles(app);
             apply_controls(app);
         }
     }
@@ -1587,6 +1647,7 @@ fn on_ui(app: &mut App, msg: UiMsg) {
     match msg {
         UiMsg::Src(id, e) => on_src(app, id, e),
         UiMsg::Found(list) => {
+            app.ui.set_searching(false);
             // A phone that stopped trying is back on the network: try again
             // (at most once a minute, so one busy elsewhere isn't hammered).
             for s in app.sources.iter_mut().filter(|s| s.paused) {
@@ -1605,7 +1666,7 @@ fn on_ui(app: &mut App, msg: UiMsg) {
                 let moved = app.sources.iter().position(|s| {
                     s.kind == f.kind && !s.usb && !s.connected && !s.disconnected && (s.reported == f.name || s.src.config().model == f.name)
                 });
-                if let Some(i) = moved {
+                if let Some(i) = moved.filter(|&i| ip_taken(app, &f.addr, Some(i)).is_none()) {
                     crate::log(&format!("{} moved from {} to {}", f.name, app.sources[i].addr, f.addr));
                     let mut cfg = app.sources[i].src.config();
                     cfg.addr = f.addr.clone();
@@ -1614,16 +1675,15 @@ fn on_ui(app: &mut App, msg: UiMsg) {
             }
             let new = new_found(app, &list);
             if app.ui.get_auto_add() {
-                // One that needs a PIN waits in Add phone (it can't connect without it).
-                for f in new.iter().filter(|f| !f.needs_pin) {
+                for f in &new {
                     let cfg = Config::new(f.kind, f.usb, &f.addr);
                     add_source(app, cfg, &f.name);
                 }
-                if new.iter().any(|f| !f.needs_pin) {
+                if !new.is_empty() {
                     save_settings(app);
                     refresh_all(app);
                 }
-                app.found = new.into_iter().filter(|f| f.needs_pin).collect();
+                app.found = Vec::new();
             } else {
                 app.found = new;
             }
@@ -1834,7 +1894,12 @@ pub fn run(start_hidden: bool) {
             refresh_all(a);
         });
     });
+    ui.on_search_now(|| {
+        with_app(|a| a.ui.set_searching(true));
+        crate::discovery::scan_now();
+    });
     ui.on_open_add(|| {
+        crate::discovery::scan_now();
         with_app(|a| {
             a.ui.set_add_error(SharedString::new());
             a.ui.set_add_open(true);
@@ -1854,7 +1919,7 @@ pub fn run(start_hidden: bool) {
             }
         });
     });
-    ui.on_add_manual(|app_i, via, addr, pin| {
+    ui.on_add_manual(|app_i, via, addr| {
         with_app(|a| {
             let usb = via == 0;
             let addr = addr.trim().to_string();
@@ -1862,9 +1927,12 @@ pub fn run(start_hidden: bool) {
                 a.ui.set_add_error("Type the phone's IP address (shown in the phone app), e.g. 192.168.1.20.".into());
                 return;
             }
+            if let Some(other) = (!usb).then(|| ip_taken(a, &addr, None)).flatten() {
+                a.ui.set_add_error(format!("{other} already uses {addr}.").into());
+                return;
+            }
             let kind = if app_i == 0 { Kind::LensLink } else { Kind::CameraPhone };
-            let mut cfg = Config::new(kind, usb, if usb { "" } else { &addr });
-            cfg.pin = pin.trim().to_string();
+            let cfg = Config::new(kind, usb, if usb { "" } else { &addr });
             add_source(a, cfg, "");
             a.ui.set_add_open(false);
             a.ui.set_add_address(SharedString::new());
@@ -1923,6 +1991,15 @@ pub fn run(start_hidden: bool) {
     ui.on_profile_save(|n| {
         with_app(|a| profile_save(a, &n));
     });
+    ui.on_profile_overwrite(|i| {
+        with_app(|a| {
+            let Some(s) = a.selected.and_then(|j| a.sources.get(j)) else { return };
+            let name = s.src.config().profiles.get(i as usize).and_then(|p| p["name"].as_str().map(String::from));
+            if let Some(name) = name {
+                profile_save(a, &name);
+            }
+        });
+    });
     ui.on_profile_apply(|i| {
         with_app(|a| profile_apply(a, i as usize));
     });
@@ -1939,20 +2016,17 @@ pub fn run(start_hidden: bool) {
     ui.on_confirm_accept(|| {
         with_app(confirm_accept);
     });
-    ui.on_set_pin(|t| {
-        with_app(|a| {
-            if let Some(s) = a.selected.and_then(|i| a.sources.get(i)) {
-                s.src.set_pin(&t);
-            }
-            save_settings(a);
-        });
-    });
     ui.on_set_address(|t| {
         with_app(|a| {
             let t = t.trim().to_string();
             let Some(i) = a.selected else { return };
             if !valid_address(&t) {
                 a.sources[i].error = Some(("That isn't an IP address, e.g. 192.168.1.20.".into(), Instant::now()));
+                refresh_detail(a);
+                return;
+            }
+            if let Some(other) = ip_taken(a, &t, Some(i)) {
+                a.sources[i].error = Some((format!("{other} already uses {t}."), Instant::now()));
                 refresh_detail(a);
                 return;
             }

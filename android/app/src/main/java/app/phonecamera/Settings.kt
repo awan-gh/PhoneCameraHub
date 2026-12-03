@@ -42,6 +42,8 @@ data class CameraSettings(
      *  "any": measure the light's own pulse rate and expose in step with it. */
     val antibanding: String = "auto",
     val greenScreen: Boolean = false,
+    /** Portrait mode: background blur strength, 0 (off) to 100. Green screen wins when both are on. */
+    val blur: Int = 0,
     val stabilization: Boolean = false,
     /** Auto exposure and white balance frozen where they are (no pumping as
      *  the scene changes). */
@@ -59,7 +61,7 @@ data class CameraSettings(
     fun toJson(): JSONObject = JSONObject()
         .put("facing", facing).put("zoom", zoom.toDouble()).put("torch", torch).put("ev", ev)
         .put("aeAuto", aeAuto).put("iso", iso).put("shutterNs", shutterNs).put("afAuto", afAuto)
-        .put("focus", focus.toDouble()).put("antibanding", antibanding).put("greenScreen", greenScreen)
+        .put("focus", focus.toDouble()).put("antibanding", antibanding).put("greenScreen", greenScreen).put("blur", blur)
         .put("stabilization", stabilization).put("lock", lock)
         .put("awb", awb).put("warmth", warmth).put("tint", tint).put("saturation", saturation)
         .put("contrast", contrast).put("hue", hue)
@@ -82,6 +84,7 @@ data class CameraSettings(
         }
         if (j.has("antibanding")) s = s.copy(antibanding = j.getString("antibanding").takeIf { it in listOf("auto", "50", "60", "off", "any") } ?: "auto")
         if (j.has("greenScreen")) s = s.copy(greenScreen = j.getBoolean("greenScreen"))
+        if (j.has("blur")) s = s.copy(blur = j.getInt("blur").coerceIn(0, 100))
         if (j.has("stabilization")) s = s.copy(stabilization = j.getBoolean("stabilization"))
         if (j.has("lock")) s = s.copy(lock = j.getBoolean("lock"))
         if (j.has("awb")) s = s.copy(awb = j.getString("awb").takeIf { it in AWB_MODES } ?: "auto")

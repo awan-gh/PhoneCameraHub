@@ -1,6 +1,6 @@
-//! CameraPhone (Android, github.com/ViniciusCostaGrillo/cameraphone)
-//! protocol: HTTP on TCP 4748 with `Authorization: Bearer <PIN or
-//! usb-zero-config>`. `GET /v1/stream?...` answers 200 and then streams
+//! Phone Camera (our Android app) protocol, which started as CameraPhone's
+//! (github.com/ViniciusCostaGrillo/cameraphone): HTTP on TCP 4748 with
+//! `Authorization: Bearer usb-zero-config`. `GET /v1/stream?...` answers 200 and then streams
 //! 16-byte-header packets; `PATCH /v1/control` adjusts the camera;
 //! `GET /v1/capabilities` describes lenses. USB goes through `adb forward`,
 //! Wi-Fi discovery through the app's UDP beacon on port 4749.
@@ -98,9 +98,7 @@ fn request(addr: &str, method: &str, path: &str, token: &str, body: &str) -> io:
 
 pub fn status_error(code: u16) -> String {
     match code {
-        401 => "Wrong or missing PIN (shown in the CameraPhone app)".into(),
-        429 => "Too many PIN attempts; the phone locked us out for a minute".into(),
-        503 => "Connection is switched off in the CameraPhone app".into(),
+        401 | 429 | 503 => "This phone runs the older CameraPhone app, which the hub no longer supports. Install Phone Camera (PhoneCamera-Android APK from github.com/awan-gh/PhoneCameraHub/releases).".into(),
         c => format!("Phone answered HTTP {c}"),
     }
 }
@@ -274,7 +272,7 @@ pub fn adb_available() -> bool {
 pub fn adb_model(serial: &str) -> Option<String> {
     // Our Phone Camera app, or the older CameraPhone (same protocol).
     let has = |pkg: &str| adb(&["-s", serial, "shell", "pm", "path", pkg]).is_some_and(|o| o.starts_with("package:"));
-    if !has("app.phonecamera") && !has("com.cameraphone.app") {
+    if !has("app.phonecamera") {
         return None;
     }
     let m = adb(&["-s", serial, "shell", "getprop", "ro.product.manufacturer"])?;
@@ -324,7 +322,10 @@ fn parse_adb_devices(o: &str) -> Vec<String> {
         .filter_map(|l| {
             let mut p = l.split_whitespace();
             let serial = p.next()?;
-            (p.next()? == "device" && serial.chars().all(|c| c.is_ascii_alphanumeric() || ".:-_".contains(c)))
+            // Wireless debugging ("192.168.1.9:37237", "adb-XYZ._adb-tls-connect._tcp") isn't
+            // a cable: that phone is reached over Wi-Fi directly.
+            let wireless = serial.contains(':') || serial.contains("._adb");
+            (p.next()? == "device" && !wireless && serial.chars().all(|c| c.is_ascii_alphanumeric() || ".:-_".contains(c)))
                 .then(|| serial.to_string())
         })
         .collect()
@@ -382,5 +383,7 @@ mod tests {
         assert_eq!(parse_beacon("nope", "1.2.3.4"), None);
         let o = "List of devices attached\nABC123\tdevice\nXYZ\tunauthorized\n\n";
         assert_eq!(parse_adb_devices(o), vec!["ABC123".to_string()]);
+        let w = "List of devices attached\n192.168.1.9:37237\tdevice\nadb-X-Y._adb-tls-connect._tcp\tdevice\nUSB1\tdevice\n";
+        assert_eq!(parse_adb_devices(w), vec!["USB1".to_string()]);
     }
 }

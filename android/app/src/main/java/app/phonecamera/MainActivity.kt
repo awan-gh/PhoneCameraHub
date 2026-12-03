@@ -1,5 +1,8 @@
 package app.phonecamera
 
+import androidx.compose.material.icons.filled.BlurOn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import android.Manifest
 import android.content.ComponentName
 import android.content.Context
@@ -208,8 +211,13 @@ private fun Overlay(svc: CameraService, ui: UiState, tray: Boolean, setTray: (Bo
     val s = ui.settings
     Box(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
         // Top bar: status pill (left), dark screen (right).
-        Row(Modifier.align(Alignment.TopStart), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.align(Alignment.TopStart)) {
             StatusPill(ui)
+            if (ui.vpn && !ui.streaming) Text(
+                "A VPN is on, so the PC can't reach this phone. Turn it off, or exclude Phone Camera in the VPN's split tunneling.",
+                color = Color.White, fontSize = 13.sp,
+                modifier = Modifier.padding(top = 8.dp).widthIn(max = 320.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xCC8A1C1C)).padding(10.dp),
+            )
         }
         Row(Modifier.align(Alignment.TopEnd)) {
             RoundButton(Icons.Filled.DarkMode, "Dark screen", onClick = onDark)
@@ -250,7 +258,7 @@ private fun StatusPill(ui: UiState) {
     }
 }
 
-/** Lens presets as zoom ratios (.6 ultra wide, 1 main, 2 crop), flashlight, green screen, switch side. */
+/** Lens presets as zoom ratios (.6 ultra wide, 1 main, 2 crop), flashlight, green screen, portrait, switch side. */
 @Composable
 private fun LensRow(svc: CameraService, s: CameraSettings) {
     val lens = remember(s.facing) { runCatching { svc.lens(s.facing) }.getOrNull() }
@@ -291,6 +299,10 @@ private fun LensRow(svc: CameraService, s: CameraSettings) {
         RoundButton(Icons.Filled.PersonOutline, "Green screen", active = s.greenScreen) {
             svc.update { it.copy(greenScreen = !it.greenScreen) }
         }
+        Spacer(Modifier.width(8.dp))
+        RoundButton(Icons.Filled.BlurOn, "Portrait", active = s.blur > 0 && !s.greenScreen) {
+            svc.update { if (it.blur > 0 && !it.greenScreen) it.copy(blur = 0) else it.copy(blur = if (it.blur > 0) it.blur else 60, greenScreen = false) }
+        }
     }
 }
 
@@ -300,7 +312,7 @@ private fun fmt(z: Float): String {
     return if (t.startsWith("0.")) t.substring(1) else t
 }
 
-private enum class Chip(val label: String) { Zoom("Zoom"), Focus("Focus"), Ev("EV"), Iso("ISO"), Shutter("Shutter"), Wb("WB"), Look("Look"), Flicker("Flicker"), Screen("Screen") }
+private enum class Chip(val label: String) { Zoom("Zoom"), Focus("Focus"), Ev("EV"), Iso("ISO"), Shutter("Shutter"), Wb("WB"), Look("Look"), Background("Background"), Flicker("Flicker"), Screen("Screen") }
 
 private val AWB_LABELS = listOf("Auto" to "auto", "Daylight" to "daylight", "Cloudy" to "cloudy", "Shade" to "shade", "Tungsten" to "tungsten", "Fluorescent" to "fluorescent")
 
@@ -315,8 +327,16 @@ private fun Tray(svc: CameraService, s: CameraSettings, onClose: () -> Unit, aut
         Modifier.fillMaxWidth(0.95f).widthIn(max = 640.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xB3000000)).padding(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            for (c in Chip.entries) {
+        // Only what this camera can do: no ISO/shutter without manual sensor control, no focus on fixed-focus lenses.
+        val chips = Chip.entries.filter { c ->
+            when (c) {
+                Chip.Iso, Chip.Shutter -> lens?.manualSensor != false
+                Chip.Focus -> (lens?.minFocus ?: 1f) > 0f
+                else -> true
+            }
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            for (c in chips) {
                 val auto = when (c) { Chip.Focus -> s.afAuto; Chip.Iso, Chip.Shutter -> s.aeAuto; Chip.Wb -> s.awb == "auto"; Chip.Flicker -> s.antibanding == "auto"; else -> false }
                 Box {
                     Text(c.label, color = if (c == chip) Color.Black else Color.White, fontSize = 13.sp,
@@ -346,7 +366,8 @@ private fun Tray(svc: CameraService, s: CameraSettings, onClose: () -> Unit, aut
                 }
             }
             Chip.Ev -> {
-                Dial("%+d".format(s.ev), s.ev.toFloat(), -12f..12f, steps = 23) { v -> svc.update { it.copy(ev = v.roundToInt()) } }
+                Dial("Brightness %+d".format(s.ev), s.ev.toFloat(), -12f..12f, steps = 23) { v -> svc.update { it.copy(ev = v.roundToInt()) } }
+                if (!s.aeAuto) Note("Brightness steers auto exposure: with manual ISO/shutter it does nothing.")
                 ChoiceRow(listOf("Follow the scene" to false, "Lock exposure & colour" to true), s.lock) { v -> svc.update { it.copy(lock = v) } }
                 Note("Lock stops the picture brightening and darkening as you move: set it while the shot looks right.")
             }
@@ -363,7 +384,7 @@ private fun Tray(svc: CameraService, s: CameraSettings, onClose: () -> Unit, aut
                 Note("Under flickering lights pick 1/100 (50 Hz mains) or 1/120 (60 Hz). Faster than the frame rate keeps 60 fps.")
             }
             Chip.Wb -> {
-                ChoiceRow(AWB_LABELS, s.awb) { v -> svc.update { it.copy(awb = v) } }
+                ChoiceRow(AWB_LABELS.filter { lens == null || it.second in lens.awbModes }, s.awb) { v -> svc.update { it.copy(awb = v) } }
                 Dial("Warmth %+d".format(s.warmth), s.warmth.toFloat(), -100f..100f) { v -> svc.update { it.copy(warmth = v.roundToInt()) } }
                 Dial("Tint %+d".format(s.tint), s.tint.toFloat(), -100f..100f) { v -> svc.update { it.copy(tint = v.roundToInt()) } }
             }
@@ -373,15 +394,41 @@ private fun Tray(svc: CameraService, s: CameraSettings, onClose: () -> Unit, aut
                 Dial("Hue %+d°".format(s.hue), s.hue.toFloat(), -180f..180f) { v -> svc.update { it.copy(hue = v.roundToInt()) } }
                 ChoiceRow(listOf("Reset look" to true), false) { _ -> svc.update { it.copy(warmth = 0, tint = 0, saturation = 0, contrast = 0, hue = 0) } }
             }
+            Chip.Background -> {
+                val mode = when { s.greenScreen -> "green"; s.blur > 0 -> "blur"; else -> "off" }
+                ChoiceRow(listOf("Off" to "off", "Green screen" to "green", "Portrait blur" to "blur"), mode) { v ->
+                    svc.update {
+                        when (v) {
+                            "green" -> it.copy(greenScreen = true)
+                            "blur" -> it.copy(greenScreen = false, blur = if (it.blur > 0) it.blur else 60)
+                            else -> it.copy(greenScreen = false, blur = 0)
+                        }
+                    }
+                }
+                if (mode == "blur") Dial("Blur ${s.blur}", s.blur.toFloat(), 1f..100f) { v -> svc.update { it.copy(blur = v.roundToInt()) } }
+                if (mode == "off") Note("Green screen replaces everything behind you with chroma green (key it in OBS); portrait blurs it. Both run on the phone.")
+            }
             Chip.Screen -> {
                 Text("Dim the screen while streaming after", color = Color.White, fontSize = 13.sp)
                 ChoiceRow(listOf("15 s" to 15, "30 s" to 30, "1 min" to 60, "5 min" to 300, "Never" to 0), autoDimSec, setAutoDim)
                 Note("The dark screen is pure black at the lowest backlight: the phone stays cooler and the stream keeps going. Double-tap to wake. You can also lock the phone; streaming continues.")
             }
             Chip.Flicker -> {
-                ChoiceRow(listOf("Any light" to "any", "Mains" to "auto", "50 Hz" to "50", "60 Hz" to "60", "Off" to "off"), s.antibanding) { v -> svc.update { it.copy(antibanding = v, aeAuto = true) } }
+                // Any light sets the shutter by hand: only on cameras that allow it.
+                val modes = listOf("Any light" to "any", "Mains" to "auto", "50 Hz" to "50", "60 Hz" to "60", "Off" to "off")
+                ChoiceRow(modes.filter { it.second != "any" || lens?.manualSensor != false }, s.antibanding) { v -> svc.update { it.copy(antibanding = v, aeAuto = true) } }
                 val st by svc.state.collectAsStateWithLifecycle()
                 if (s.antibanding == "any" && st.flicker.isNotEmpty()) Text(st.flicker, color = CameraYellow, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+                // Still rolling (or the lights changed)? Measure again.
+                if (s.antibanding == "any") ChoiceRow(listOf("Measure again" to true), false) { _ -> svc.remeasureFlicker() }
+                // Fine-tune by hand: slide until the lines stop (log scale, 1/500 s to the frame time).
+                val exp = svc.flickerExpNs()
+                if (s.antibanding == "any" && exp > 0) {
+                    val maxNs = svc.flickerMaxNs().toFloat()
+                    Dial("Shutter 1/%.0f s (%.2f ms)".format(1e9 / exp, exp / 1e6), ln(exp.toFloat()), ln(2_000_000f)..ln(maxNs)) { v ->
+                        svc.setFlickerShutter(exp(v).toLong())
+                    }
+                }
                 Note(if (s.antibanding == "any") "Measures how fast your lights pulse (LED panels have their own rate) and keeps the shutter in step with it; brightness follows the scene through ISO."
                      else "Mains: auto exposure keeps in step with 50/60 Hz mains lighting. For LED panels with rolling bands, choose Any light.")
             }

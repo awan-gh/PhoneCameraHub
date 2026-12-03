@@ -12,7 +12,7 @@ pub fn explain(e: &io::Error, app: &str, host: &str) -> String {
     match e.kind() {
         io::ErrorKind::ConnectionRefused => format!("{app} isn't open on the phone at {host}"),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-            format!("No phone answers at {host} (it may be off, asleep, or on another network)")
+            format!("No phone answers at {host} (it may be off, asleep, on another network, or have a VPN on)")
         }
         io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => format!("{host} isn't reachable from this PC's networks"),
         _ => format!("Can't reach {host}: {e}"),

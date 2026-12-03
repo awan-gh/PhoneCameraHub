@@ -7,6 +7,14 @@ use crate::source::Kind;
 use crate::transport;
 use crate::ui::{UiMsg, post};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by "Search now": the next round starts at once and includes the port sweep.
+static SCAN_NOW: AtomicBool = AtomicBool::new(false);
+
+pub fn scan_now() {
+    SCAN_NOW.store(true, Ordering::Relaxed);
+}
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -16,8 +24,6 @@ pub struct Found {
     /// Wi-Fi: IP. USB: udid / adb serial.
     pub addr: String,
     pub name: String,
-    /// CameraPhone on Wi-Fi with a PIN switched on: needs it to connect.
-    pub needs_pin: bool,
 }
 
 pub fn start() {
@@ -25,21 +31,29 @@ pub fn start() {
         let adb = camphone::adb_available();
         let mut names = HashMap::new();
         for round in 0u32.. {
+            let forced = SCAN_NOW.swap(false, Ordering::Relaxed);
             let mut found = scan(adb, &mut names);
             // Every ~30 s, and on the first round: the port sweep for
             // CameraPhones that the beacon and mDNS missed.
             // The port sweep: every ~30 s while the window is open, every few minutes otherwise.
-            if round % 8 == 0 && (crate::ui::window_visible() || round % 40 == 0) {
-                for (name, ip, needs_pin) in camphone::sweep(Duration::from_millis(300)) {
+            if forced || (round % 8 == 0 && (crate::ui::window_visible() || round % 40 == 0)) {
+                for (name, ip, old_pin) in camphone::sweep(Duration::from_millis(300)) {
                     if !found.iter().any(|f| f.kind == Kind::CameraPhone && !f.usb && f.addr.split(':').next() == Some(ip.as_str())) {
-                        found.push(Found { kind: Kind::CameraPhone, usb: false, addr: ip, name, needs_pin });
+                        if !old_pin {
+                            found.push(Found { kind: Kind::CameraPhone, usb: false, addr: ip, name });
+                        }
                     }
                 }
             }
             post(UiMsg::Found(found));
             // Hidden in the tray: look less often (phones still come back on their own).
-            let pause = if crate::ui::window_visible() { 4 } else { 20 };
-            std::thread::sleep(Duration::from_secs(pause));
+            let pause = if crate::ui::window_visible() { 16 } else { 80 };
+            for _ in 0..pause {
+                if SCAN_NOW.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
     });
 }
@@ -62,7 +76,7 @@ fn scan(adb: bool, names: &mut HashMap<String, String>) -> Vec<Found> {
                 n
             }
         };
-        out.push(Found { kind: Kind::LensLink, usb: true, addr: d.udid, name, needs_pin: false });
+        out.push(Found { kind: Kind::LensLink, usb: true, addr: d.udid, name });
     }
     if adb {
         for serial in camphone::adb_devices() {
@@ -75,7 +89,7 @@ fn scan(adb: bool, names: &mut HashMap<String, String>) -> Vec<Found> {
                     n
                 }
             };
-            out.push(Found { kind: Kind::CameraPhone, usb: true, addr: serial, name, needs_pin: false });
+            out.push(Found { kind: Kind::CameraPhone, usb: true, addr: serial, name });
         }
     }
     // The Wi-Fi searches run at once: LensLink by mDNS, CameraPhone by its
@@ -84,15 +98,16 @@ fn scan(adb: bool, names: &mut HashMap<String, String>) -> Vec<Found> {
     let beacon = std::thread::spawn(move || camphone::discover(t));
     let android = std::thread::spawn(move || transport::mdns_browse("_cameraphone._tcp.local", t));
     for (name, ip) in transport::mdns_browse(transport::LENSLINK_SERVICE, t) {
-        out.push(Found { kind: Kind::LensLink, usb: false, addr: ip, name, needs_pin: false });
+        out.push(Found { kind: Kind::LensLink, usb: false, addr: ip, name });
     }
-    for (name, host, needs_pin) in beacon.join().unwrap_or_default() {
-        out.push(Found { kind: Kind::CameraPhone, usb: false, addr: host, name, needs_pin });
+    // A PIN flag means the old CameraPhone app: not supported.
+    for (name, host, _) in beacon.join().unwrap_or_default().into_iter().filter(|b| !b.2) {
+        out.push(Found { kind: Kind::CameraPhone, usb: false, addr: host, name });
     }
     for (name, ip) in android.join().unwrap_or_default() {
         if !out.iter().any(|f| f.kind == Kind::CameraPhone && !f.usb && f.addr.split(':').next() == Some(ip.as_str())) {
             let name = name.strip_prefix("CameraPhone-").unwrap_or(&name).to_string();
-            out.push(Found { kind: Kind::CameraPhone, usb: false, addr: ip, name, needs_pin: false });
+            out.push(Found { kind: Kind::CameraPhone, usb: false, addr: ip, name });
         }
     }
     out

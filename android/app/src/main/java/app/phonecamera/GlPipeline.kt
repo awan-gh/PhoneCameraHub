@@ -21,7 +21,8 @@ import java.nio.FloatBuffer
  * the encoder's input surface (the stream) and, when the app is on screen,
  * the preview. The shader turns the picture upright for the way the phone
  * is held and, with green screen on, replaces everything but the person
- * with chroma green using the segmentation mask.
+ * with chroma green using the segmentation mask; in portrait mode it blurs
+ * the background instead (from a small upright copy of the frame).
  */
 class GlPipeline {
     private val thread = HandlerThread("gl").apply { start() }
@@ -34,6 +35,15 @@ class GlPipeline {
     private var program = 0
     private var oesTex = 0
     private var maskTex = 0
+    private var bgProgram = 0
+    private var blurProgram = 0
+    private var guideProgram = 0
+    /** Small upright copy of the picture (rgb) with the coarse mask (alpha): the guided filter's input. */
+    private val guideTex = IntArray(1)
+    private val guideFbo = IntArray(1)
+    /** Two small textures the blur ping-pongs between: [0] ends up holding the result. */
+    private val bgTex = IntArray(2)
+    private val bgFbo = IntArray(2)
     lateinit var cameraTexture: SurfaceTexture
         private set
     private val stMatrix = FloatArray(16)
@@ -53,6 +63,8 @@ class GlPipeline {
     private var camW = 1920
     private var camH = 1080
     @Volatile var greenScreen = false
+    /** Portrait mode's background blur, 0 (off) to 1. */
+    @Volatile var blur = 0f
     /** warmth, tint, saturation, contrast (-1..1) and hue (radians). */
     @Volatile var look = floatArrayOf(0f, 0f, 0f, 0f, 0f)
     @Volatile var onFrameDrawn: (() -> Unit)? = null
@@ -93,6 +105,9 @@ class GlPipeline {
         EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
 
         program = buildProgram(VERTEX, FRAGMENT)
+        bgProgram = buildProgram(VERTEX, BG_FRAGMENT)
+        blurProgram = buildProgram(VERTEX, BLUR_FRAGMENT)
+        guideProgram = buildProgram(VERTEX, GUIDE_FRAGMENT)
         val tex = IntArray(2)
         GLES20.glGenTextures(2, tex, 0)
         oesTex = tex[0]
@@ -107,6 +122,19 @@ class GlPipeline {
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        // The small upright copies the portrait blur and the guided filter work on.
+        GLES20.glGenTextures(2, bgTex, 0); GLES20.glGenFramebuffers(2, bgFbo, 0)
+        GLES20.glGenTextures(1, guideTex, 0); GLES20.glGenFramebuffers(1, guideFbo, 0)
+        for ((tex, fbo) in listOf(bgTex[0] to bgFbo[0], bgTex[1] to bgFbo[1], guideTex[0] to guideFbo[0])) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, BG, BG, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            for (p in listOf(GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_TEXTURE_MAG_FILTER)) GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, p, GLES20.GL_LINEAR)
+            for (p in listOf(GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_TEXTURE_WRAP_T)) GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, p, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tex, 0)
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
 
         cameraTexture = SurfaceTexture(oesTex)
         cameraTexture.setOnFrameAvailableListener({ draw() }, handler)
@@ -163,7 +191,51 @@ class GlPipeline {
             pendingMask = null
             hasMask = true
         }
-        if (!greenScreen) hasMask = false
+        if (!greenScreen && blur <= 0f) hasMask = false
+        if (hasMask) {
+            // The guided filter's small copy: picture + coarse mask.
+            EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, guideFbo[0])
+            GLES20.glViewport(0, 0, BG, BG)
+            GLES20.glUseProgram(guideProgram)
+            bindCommon(guideProgram)
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(guideProgram, "uTexel"), 0.25f / BG, 0.25f / BG)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(guideProgram, "uMask"), 1)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        }
+        if (!greenScreen && blur > 0f && hasMask) {
+            EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
+            // 1. Small upright copy of the background only (the person weighted out, weight in alpha).
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bgFbo[0])
+            GLES20.glViewport(0, 0, BG, BG)
+            GLES20.glUseProgram(bgProgram)
+            bindCommon(bgProgram)
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(bgProgram, "uTexel"), 0.25f / BG, 0.25f / BG)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(bgProgram, "uMask"), 1)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            // 2. Gaussian blur, across then down (twice for the strong end: smooth, no ghost copies).
+            GLES20.glUseProgram(blurProgram)
+            val pos = GLES20.glGetAttribLocation(blurProgram, "aPos")
+            GLES20.glEnableVertexAttribArray(pos)
+            GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 0, quad)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(blurProgram, "uSrc"), 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            val step = (0.5f + 2.5f * blur) / BG
+            repeat(if (blur > 0.5f) 2 else 1) {
+                for ((from, dir) in listOf(0 to floatArrayOf(step, 0f), 1 to floatArrayOf(0f, step))) {
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bgFbo[1 - from])
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTex[from])
+                    GLES20.glUniform2f(GLES20.glGetUniformLocation(blurProgram, "uStep"), dir[0], dir[1])
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                }
+            }
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        }
         if (encoderSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(display, encoderSurface, encoderSurface, context)
             render(0, 0, encW, encH, encW, encH)
@@ -188,28 +260,41 @@ class GlPipeline {
     private fun render(x: Int, y: Int, w: Int, h: Int, sw: Int, sh: Int) {
         GLES20.glViewport(x, y, w, h)
         GLES20.glUseProgram(program)
-        val pos = GLES20.glGetAttribLocation(program, "aPos")
-        GLES20.glEnableVertexAttribArray(pos)
-        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 0, quad)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uSt"), 1, false, stMatrix, 0)
-        val r = Math.toRadians(rotation.toDouble())
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uRot"), Math.cos(r).toFloat(), Math.sin(r).toFloat())
+        bindCommon(program)
         // Not quarter-turned, the picture is the tall portrait one (camW tall,
         // camH wide): show the middle band that fills the output's shape.
         val crop = if (rotation % 180 == 0) (h.toFloat() / w) / (camW.toFloat() / camH) else 1f
         GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uCrop"), crop.coerceAtMost(1f))
+        val portrait = !greenScreen && blur > 0f && hasMask
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uBlur"), if (portrait) 1f else 0f)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTex[0])
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uBg"), 2)
         val l = look
         GLES20.glUniform4f(GLES20.glGetUniformLocation(program, "uLook"), l[0], l[1], l[2], l[3])
         GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uHue"), Math.cos(l[4].toDouble()).toFloat(), Math.sin(l[4].toDouble()).toFloat())
         GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uGreen"), if (greenScreen && hasMask) 1f else 0f)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uCam"), 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uMask"), 1)
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uMaskTexel"), 1f / maxOf(1, maskW), 1f / maxOf(1, maskH))
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, guideTex[0])
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uGuide"), 3)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uGuideTexel"), 1f / BG)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    /** The quad, the camera texture and the upright turn, shared by both programs. */
+    private fun bindCommon(p: Int) {
+        val pos = GLES20.glGetAttribLocation(p, "aPos")
+        GLES20.glEnableVertexAttribArray(pos)
+        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 0, quad)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(p, "uSt"), 1, false, stMatrix, 0)
+        val r = Math.toRadians(rotation.toDouble())
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(p, "uRot"), Math.cos(r).toFloat(), Math.sin(r).toFloat())
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uCam"), 0)
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -238,6 +323,67 @@ class GlPipeline {
     }
 
     companion object {
+        /** Size of the small copies (square; stretched to the picture). */
+        private const val BG = 256
+        // The picture (4 taps, a little softened) with the coarse mask in alpha.
+        private const val GUIDE_FRAGMENT = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vPos;
+            uniform samplerExternalOES uCam;
+            uniform mat4 uSt;
+            uniform vec2 uRot;
+            uniform vec2 uTexel;
+            uniform sampler2D uMask;
+            vec3 camAt(vec2 u) {
+                vec2 d = u - 0.5;
+                vec2 s = 0.5 + vec2(d.x * uRot.x - d.y * uRot.y, d.x * uRot.y + d.y * uRot.x);
+                return texture2D(uCam, (uSt * vec4(s, 0.0, 1.0)).xy).rgb;
+            }
+            void main() {
+                vec3 c = camAt(vPos + vec2(-uTexel.x, -uTexel.y)) + camAt(vPos + vec2(uTexel.x, -uTexel.y))
+                       + camAt(vPos + vec2(-uTexel.x, uTexel.y)) + camAt(vPos + vec2(uTexel.x, uTexel.y));
+                gl_FragColor = vec4(c * 0.25, texture2D(uMask, vec2(vPos.x, 1.0 - vPos.y)).r);
+            }
+        """
+        // 9-tap Gaussian along uStep; the weight (alpha) is blurred with the colour.
+        private const val BLUR_FRAGMENT = """
+            precision mediump float;
+            varying vec2 vPos;
+            uniform sampler2D uSrc;
+            uniform vec2 uStep;
+            void main() {
+                vec4 s = texture2D(uSrc, vPos) * 0.2270
+                    + (texture2D(uSrc, vPos + uStep) + texture2D(uSrc, vPos - uStep)) * 0.1945
+                    + (texture2D(uSrc, vPos + 2.0 * uStep) + texture2D(uSrc, vPos - 2.0 * uStep)) * 0.1216
+                    + (texture2D(uSrc, vPos + 3.0 * uStep) + texture2D(uSrc, vPos - 3.0 * uStep)) * 0.0540
+                    + (texture2D(uSrc, vPos + 4.0 * uStep) + texture2D(uSrc, vPos - 4.0 * uStep)) * 0.0162;
+                gl_FragColor = s;
+            }
+        """
+        // The upright picture, a little softened (4 taps), for the portrait blur.
+        private const val BG_FRAGMENT = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vPos;
+            uniform samplerExternalOES uCam;
+            uniform mat4 uSt;
+            uniform vec2 uRot;
+            uniform vec2 uTexel;
+            uniform sampler2D uMask;
+            vec3 camAt(vec2 u) {
+                vec2 d = u - 0.5;
+                vec2 s = 0.5 + vec2(d.x * uRot.x - d.y * uRot.y, d.x * uRot.y + d.y * uRot.x);
+                return texture2D(uCam, (uSt * vec4(s, 0.0, 1.0)).xy).rgb;
+            }
+            void main() {
+                vec3 c = camAt(vPos + vec2(-uTexel.x, -uTexel.y)) + camAt(vPos + vec2(uTexel.x, -uTexel.y))
+                       + camAt(vPos + vec2(-uTexel.x, uTexel.y)) + camAt(vPos + vec2(uTexel.x, uTexel.y));
+                // Background weight: the person is left out so they don't bleed into the blur.
+                float w = 1.0 - texture2D(uMask, vec2(vPos.x, 1.0 - vPos.y)).r;
+                gl_FragColor = vec4(c * 0.25 * w, w);
+            }
+        """
         private const val VERTEX = """
             attribute vec2 aPos;
             varying vec2 vPos;
@@ -256,7 +402,10 @@ class GlPipeline {
             uniform float uGreen;
             uniform vec4 uLook;   // warmth, tint, saturation, contrast
             uniform vec2 uHue;    // cos, sin of the hue turn
-            uniform vec2 uMaskTexel;
+            uniform sampler2D uGuide;
+            uniform float uGuideTexel;
+            uniform sampler2D uBg;
+            uniform float uBlur;
             // The camera's colour at an upright position.
             vec3 camAt(vec2 u) {
                 vec2 d = u - 0.5;
@@ -285,31 +434,47 @@ class GlPipeline {
                 vec2 d = u - 0.5;
                 vec2 s = 0.5 + vec2(d.x * uRot.x - d.y * uRot.y, d.x * uRot.y + d.y * uRot.x);
                 vec4 c = texture2D(uCam, (uSt * vec4(s, 0.0, 1.0)).xy);
+                vec3 raw = c.rgb;
                 c.rgb = look(c.rgb);
-                if (uGreen > 0.5) {
+                if (uGreen > 0.5 || uBlur > 0.0) {
                     // The mask is upright already; its rows run top to bottom.
                     vec2 mu = vec2(u.x, 1.0 - u.y);
                     float m = texture2D(uMask, mu).r;
-                    if (m > 0.02 && m < 0.98) {
-                        // Near an edge: the low-resolution mask is refined against the
-                        // full-resolution picture (joint bilateral upsampling), so the cut
-                        // follows real colour edges such as hair and shoulders.
-                        vec3 c0 = c.rgb;
-                        float sw = 0.0, sm = 0.0;
-                        for (int y = -1; y <= 1; y++) {
-                            for (int x = -1; x <= 1; x++) {
-                                vec2 o = vec2(float(x), float(y)) * uMaskTexel;
-                                float mv = texture2D(uMask, mu + o).r;
-                                vec3 cv = camAt(u + vec2(o.x, -o.y));
-                                vec3 dc = cv - c0;
-                                float w = exp(-dot(dc, dc) * 40.0) * (x == 0 && y == 0 ? 1.0 : 0.6);
-                                sw += w; sm += w * mv;
+                    if (m > 0.01 && m < 0.99) {
+                        // Near an edge: guided filter (colour guide). Around each pixel the
+                        // coarse mask is fitted as a linear function of the picture's colour,
+                        // then that fit is applied to the full-resolution colour here, so the
+                        // cut snaps to real edges such as hair and shoulders.
+                        highp vec3 mI = vec3(0.0), mIP = vec3(0.0), sAA = vec3(0.0), sAB = vec3(0.0);
+                        highp float mP = 0.0;
+                        for (int y = -2; y <= 2; y++) {
+                            for (int x = -2; x <= 2; x++) {
+                                highp vec4 t = texture2D(uGuide, u + vec2(float(x), float(y)) * uGuideTexel);
+                                mI += t.rgb; mP += t.a; mIP += t.rgb * t.a;
+                                sAA += t.rgb * t.rgb; sAB += vec3(t.r * t.g, t.r * t.b, t.g * t.b);
                             }
                         }
-                        m = sm / sw;
+                        mI /= 25.0; mP /= 25.0; mIP /= 25.0; sAA /= 25.0; sAB /= 25.0;
+                        const highp float e = 0.002;
+                        highp float rr = sAA.x - mI.r * mI.r + e, gg = sAA.y - mI.g * mI.g + e, bb = sAA.z - mI.b * mI.b + e;
+                        highp float rg = sAB.x - mI.r * mI.g, rb = sAB.y - mI.r * mI.b, gb = sAB.z - mI.g * mI.b;
+                        highp vec3 cv = mIP - mI * mP;
+                        highp float c00 = gg * bb - gb * gb, c01 = rb * gb - rg * bb, c02 = rg * gb - rb * gg;
+                        highp float c11 = rr * bb - rb * rb, c12 = rg * rb - rr * gb, c22 = rr * gg - rg * rg;
+                        highp float det = rr * c00 + rg * c01 + rb * c02;
+                        highp vec3 ga = vec3(c00 * cv.r + c01 * cv.g + c02 * cv.b,
+                                             c01 * cv.r + c11 * cv.g + c12 * cv.b,
+                                             c02 * cv.r + c12 * cv.g + c22 * cv.b) / det;
+                        m = clamp(dot(ga, raw) + mP - dot(ga, mI), 0.0, 1.0);
                     }
-                    float a = smoothstep(0.4, 0.6, m);
-                    c = vec4(mix(vec3(0.0, 0.694, 0.251), c.rgb, a), 1.0);
+                    float a = smoothstep(0.3, 0.7, m);
+                    if (uGreen > 0.5) {
+                        c = vec4(mix(vec3(0.0, 0.694, 0.251), c.rgb, a), 1.0);
+                    } else if (a < 0.999) {
+                        // Portrait: the blurred background (colour carried with its weight).
+                        vec4 bg = texture2D(uBg, u);
+                        c.rgb = mix(look(bg.rgb / max(bg.a, 0.02)), c.rgb, a);
+                    }
                 }
                 gl_FragColor = c;
             }

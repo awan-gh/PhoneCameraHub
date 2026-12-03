@@ -8,7 +8,14 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaCodecList
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -33,6 +40,8 @@ data class UiState(
     val fps: Int = 0,
     val mbps: Float = 0f,
     val address: String = "",
+    /** A VPN is on: it usually keeps the PC from reaching this phone. */
+    val vpn: Boolean = false,
     val error: String? = null,
     /** Flicker-free exposure status ("Light pulses at 360 Hz · …"). */
     val flicker: String = "",
@@ -55,6 +64,8 @@ class CameraService : Service(), CameraHost {
     private var tap: FrameTap? = null
     /** Camera and rate the flicker result belongs to. */
     private var flickerKey = ""
+    /** Any light measures only when asked: chosen, or Measure again. Never on other changes. */
+    private var measureWanted = false
     private val flicker = Flicker { exp, iso ->
         engine.manualOverride = exp to iso
         engine.reapply()
@@ -76,7 +87,8 @@ class CameraService : Service(), CameraHost {
      *  front camera sees the turn mirrored). */
     private fun updateRotation() {
         val lens = engine.lens(running?.facing ?: settings.facing)
-        val r = if (lens.facing == "front") (360 - deviceDeg) % 360 else deviceDeg
+        val deg = deviceDeg
+        val r = if (lens.facing == "front") (360 - deg) % 360 else deg
         if (r != gl.rotation) gl.rotation = r
     }
 
@@ -106,7 +118,7 @@ class CameraService : Service(), CameraHost {
         gl = GlPipeline()
         gl.onFrameDrawn = { countFrame() }
         settings = CameraSettings.load(this)
-        gl.greenScreen = settings.greenScreen
+        applyBackground(settings)
         applyLook(settings)
         server = Server(this, this)
         server.start()
@@ -119,7 +131,23 @@ class CameraService : Service(), CameraHost {
             }
         }
         orientation.enable()
-        _state.value = _state.value.copy(address = localAddress())
+        refreshNet()
+        // Wi-Fi changes and VPNs coming and going: keep the address and the VPN warning current.
+        val all = NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        getSystemService(ConnectivityManager::class.java).registerNetworkCallback(all, netCallback)
+    }
+
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = refreshNet()
+        override fun onLost(network: Network) = refreshNet()
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refreshNet()
+    }
+
+    private fun refreshNet() {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        val vpn = cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
+        _state.value = _state.value.copy(address = localAddress(), vpn = vpn)
     }
 
     // Not sticky: Android won't let a camera service start again while the app
@@ -146,6 +174,7 @@ class CameraService : Service(), CameraHost {
     }
 
     override fun onDestroy() {
+        runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) }
         orientation.disable()
         server.stop()
         sink?.close()
@@ -176,22 +205,25 @@ class CameraService : Service(), CameraHost {
         val oldTap = tap; val oldSeg = segmenter
         tap = null; segmenter = null
         flicker.stop()
-        engine.manualOverride = null
+        // Same camera with a result: keep its shutter from the first frame (no auto exposure jump).
+        val resume = settings.antibanding == "any" && !measureWanted && flickerKey == p.facing
+        if (!resume) engine.manualOverride = null
         val lens = engine.lens(p.facing)
-        if (settings.greenScreen) {
-            segmenter = Segmenter({ sensorRotation() }) { m, w, h -> gl.setMask(m, w, h) }
-        }
-        val anyLight = settings.antibanding == "any"
-        if (settings.greenScreen || anyLight) {
-            val sz = lens.smallYuv()
-            tap = FrameTap(sz.width, sz.height, engine.handler, { flicker }, { segmenter }, { engine.readoutNs() })
-        }
+        val masks = needsMask(settings)
+        if (masks) segmenter = Segmenter({ sensorRotation() }) { m, w, h -> gl.setMask(m, w, h) }
+        val anyLight = settings.antibanding == "any" && lens.manualSensor
+        // The small analysis copy is always attached (it costs little), so turning green
+        // screen / portrait on or off never restarts the camera (which reset exposure).
+        val sz = lens.smallYuv()
+        tap = FrameTap(sz.width, sz.height, engine.handler, { flicker }, { segmenter }, { engine.readoutNs() })
         running = p
         updateRotation()
         engine.start(p.facing, cameraSurface, tap?.reader?.surface, p.fps, settings.copy(facing = p.facing)) {
             encoder?.requestKeyframe()
-            // Let auto exposure settle, then measure the light from there.
-            if (anyLight) engine.handler.postDelayed({ startFlicker() }, 1500)
+            // A measurement: let auto exposure settle, then measure from there.
+            if (anyLight) {
+                if (measureWanted) engine.handler.postDelayed({ startFlicker() }, 1500) else startFlicker()
+            }
         }
         engine.handler.post { oldTap?.close(); oldSeg?.close() }
         holdLocks(withEncoder)
@@ -205,12 +237,29 @@ class CameraService : Service(), CameraHost {
         engine.handler.post { t?.close(); s?.close() }
     }
 
+    private fun needsMask(s: CameraSettings) = s.greenScreen || s.blur > 0
+
+    private fun applyBackground(s: CameraSettings) {
+        gl.greenScreen = s.greenScreen
+        gl.blur = s.blur / 100f
+    }
+
+
     private fun startFlicker() {
         val p = running ?: return
         if (settings.antibanding != "any") return
         val lens = engine.lens(p.facing)
-        val key = "${p.facing}@${p.fps}"
-        if (key == flickerKey && flicker.resume()) return
+        if (!lens.manualSensor) return
+        // Per camera only: a new size or frame rate from the PC keeps the measured shutter.
+        val key = p.facing
+        if (key == flickerKey && flicker.resume(p.fps)) return
+        // No result to go back to and not asked to measure: auto exposure stays.
+        if (!measureWanted) {
+            // A measurement cut short leaves no result: drop its last trial shutter.
+            if (engine.manualOverride != null) { engine.manualOverride = null; engine.reapply() }
+            return
+        }
+        measureWanted = false
         flickerKey = key
         val iso = engine.resultIso.takeIf { it > 0 } ?: 400
         val exp = engine.resultExposureNs.takeIf { it > 0 } ?: (1_000_000_000L / p.fps)
@@ -291,6 +340,30 @@ class CameraService : Service(), CameraHost {
 
     override fun control(patch: JSONObject) {
         update { it.merge(patch) }
+        if (patch.optBoolean("flickerRemeasure")) remeasureFlicker()
+        if (patch.has("flickerShutterNs")) setFlickerShutter(patch.getLong("flickerShutterNs"))
+    }
+
+    fun flickerExpNs() = if (flicker.phase == Flicker.Phase.Run) flicker.expNs else 0L
+    fun flickerMaxNs() = flicker.frameTimeNs
+
+    /** Any light: nudge the measured shutter by hand (on the camera thread, where the measuring runs). */
+    fun setFlickerShutter(ns: Long) {
+        engine.handler.post { flicker.setShutter(ns) }
+    }
+
+    /** Any light: forget the result and measure the light again (back to auto exposure first). */
+    fun remeasureFlicker() {
+        synchronized(lock) {
+            if (settings.antibanding != "any" || running == null) return
+            flickerKey = ""
+            measureWanted = true
+            flicker.stop()
+            engine.manualOverride = null
+            engine.reapply()
+            // Let auto exposure settle, then measure from there.
+            engine.handler.postDelayed({ synchronized(lock) { startFlicker() } }, 1500)
+        }
     }
 
     override fun tally(state: String) {
@@ -303,13 +376,24 @@ class CameraService : Service(), CameraHost {
         val new = f(old)
         settings = new
         CameraSettings.save(this, new)
-        gl.greenScreen = new.greenScreen
+        applyBackground(new)
         applyLook(new)
         if (new.ev != old.ev) flicker.setEv(new.ev)
         val anyChanged = (new.antibanding == "any") != (old.antibanding == "any")
         // Choosing Any light again measures afresh (the lights may have changed).
-        if (anyChanged && new.antibanding == "any") flickerKey = ""
-        if (new.facing != old.facing || new.greenScreen != old.greenScreen || anyChanged ||
+        if (anyChanged && new.antibanding == "any") {
+            flickerKey = ""
+            measureWanted = true
+        }
+        if (needsMask(new) != needsMask(old) && running != null) {
+            // Effects on/off: only the segmenter starts or stops; the camera keeps running.
+            val prev = segmenter
+            segmenter = if (needsMask(new)) Segmenter({ sensorRotation() }) { m, w, h -> gl.setMask(m, w, h) } else null
+            engine.handler.post { prev?.close() }
+        }
+        // Under Any light the stream is pinned to the main lens at 1x and up (see CameraEngine).
+        val pinChanged = new.antibanding == "any" && (new.zoom >= 1f) != (old.zoom >= 1f)
+        if (new.facing != old.facing || anyChanged || pinChanged ||
             (new.antibanding == "any" && new.aeAuto && !old.aeAuto)) {
             // A different camera or an extra output: reconfigure (the stream keeps going).
             if (running != null) refreshCamera()
@@ -318,7 +402,16 @@ class CameraService : Service(), CameraHost {
         }
     }
 
+    /** Video encoders this phone has (every Android phone has H.264). */
+    private val codecs by lazy {
+        val hevc = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { c ->
+            c.isEncoder && c.supportedTypes.any { it.equals("video/hevc", true) }
+        }
+        if (hevc) listOf("h264", "hevc") else listOf("h264")
+    }
+
     override fun capabilities(): JSONObject {
+        val manual = engine.lenses.any { it.manualSensor }
         val lenses = JSONArray()
         for (l in engine.lenses) {
             val res = JSONArray()
@@ -333,26 +426,43 @@ class CameraService : Service(), CameraHost {
                 .put("expMinNs", l.exposure.lower).put("expMaxNs", l.exposure.upper)
                 .put("minFocus", l.minFocus.toDouble())
                 .put("hasFlash", l.hasFlash)
+                .put("manualSensor", l.manualSensor).put("stabilization", l.stabilization)
+                .put("awb", JSONArray(l.awbModes))
                 .put("resolutions", res))
         }
         return JSONObject()
             .put("app", "PhoneCamera").put("version", 1)
             .put("deviceModel", "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}")
-            .put("codecs", JSONArray(listOf("h264", "hevc")))
-            .put("greenScreen", true)
-            .put("antibanding", JSONArray(listOf("auto", "50", "60", "off", "any")))
-            .put("awb", JSONArray(CameraSettings.AWB_MODES))
+            .put("codecs", JSONArray(codecs))
+            .put("greenScreen", true).put("portrait", true)
+            // Any light needs the shutter set by hand.
+            .put("antibanding", JSONArray(listOf("auto", "50", "60", "off") + if (manual) listOf("any") else emptyList()))
+            .put("manualSensor", manual)
+            .put("stabilization", engine.lenses.any { it.stabilization })
+            .put("awb", JSONArray(CameraSettings.AWB_MODES.filter { m -> engine.lenses.any { m in it.awbModes } }))
             .put("look", true)
             .put("lenses", lenses)
     }
 
+    /** Battery percent, charging, battery temperature (°C) and Android's thermal status, for the PC's status line. */
+    private fun power(j: JSONObject): JSONObject {
+        val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return j
+        val scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val thermal = getSystemService(PowerManager::class.java).currentThermalStatus
+        return j.put("battery", b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / scale)
+            .put("charging", b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
+            .put("tempC", b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0)
+            .put("thermal", listOf("nominal", "light", "moderate", "severe", "critical", "emergency", "shutdown").getOrElse(thermal) { "nominal" })
+    }
+
     override fun state(): JSONObject {
         val s = _state.value
-        return settings.toJson()
+        return power(settings.toJson())
             .put("streaming", s.streaming).put("onAir", s.onAir)
             .put("fps", s.fps).put("mbps", s.mbps.toDouble())
             .put("flicker", flicker.describe()).put("flickerHz", flicker.hz)
             .put("flickerLevel", flicker.level).put("flickerTarget", flicker.target)
+            .put("flickerExpNs", if (flicker.phase == Flicker.Phase.Run) flicker.expNs else 0L).put("flickerMaxNs", flicker.frameTimeNs)
             .put("resultIso", engine.resultIso).put("resultExposureNs", engine.resultExposureNs)
     }
 
@@ -371,7 +481,8 @@ class CameraService : Service(), CameraHost {
     companion object {
         fun localAddress(): String = runCatching {
             NetworkInterface.getNetworkInterfaces().toList()
-                .filter { it.isUp && !it.isLoopback }
+                // Not a VPN's tunnel: its address isn't reachable from the PC.
+                .filter { it.isUp && !it.isLoopback && !it.isPointToPoint && !it.name.startsWith("tun") }
                 .flatMap { it.inetAddresses.toList() }
                 .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress
         }.getOrNull() ?: ""
